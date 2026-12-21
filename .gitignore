@@ -1,0 +1,6 @@
+tools.zip
+tools-download/
+build/
+dist/
+*.spec
+__pycache__/

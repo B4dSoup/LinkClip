@@ -1,0 +1,88 @@
+name: Build apps
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2022,   name: Windows }
+          - { os: ubuntu-22.04,   name: Linux }
+          - { os: macos-15-intel, name: Mac-Intel }
+          - { os: macos-15,       name: Mac-Apple-Silicon }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install pyinstaller
+      - run: python fetch_tools.py
+
+      - name: Package
+        run: |
+          pyinstaller --noconfirm --windowed --name "Video Downloader" \
+            --add-data "tools.zip:." --add-data "licenses:licenses" app.py
+
+      - name: Check that the packaged app can run every tool
+        run: |
+          case "${{ matrix.name }}" in
+            Windows) app="dist/Video Downloader/Video Downloader.exe" ;;
+            Linux)   app="dist/Video Downloader/Video Downloader" ;;
+            Mac*)    app="dist/Video Downloader.app/Contents/MacOS/Video Downloader" ;;
+          esac
+          code=0
+          "$app" --self-test self-test.txt || code=$?
+          cat self-test.txt
+          exit $code
+
+      - name: Zip
+        run: |
+          mkdir out
+          case "${{ matrix.name }}" in
+            Windows)
+              cp -r licenses "dist/Video Downloader/"
+              cd dist && 7z a "../out/Video-Downloader-Windows.zip" "Video Downloader" ;;
+            Linux)
+              cp -r licenses "dist/Video Downloader/"
+              tar -C dist -czf out/Video-Downloader-Linux.tar.gz "Video Downloader" ;;
+            Mac*)
+              rm -rf "dist/Video Downloader"  # PyInstaller leaves a loose copy here
+              mkdir "dist/Video Downloader"
+              mv "dist/Video Downloader.app" licenses "dist/Video Downloader/"
+              ditto -c -k --keepParent "dist/Video Downloader" "out/Video-Downloader-${{ matrix.name }}.zip" ;;
+          esac
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: out/*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: out
+          merge-multiple: true
+      - name: Put the four downloads on the Releases page
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-${{ github.run_number }}" out/* \
+            --repo "${{ github.repository }}" --target "${{ github.sha }}" \
+            --title "Video Downloader (build ${{ github.run_number }})" \
+            --notes "Windows: extract the whole zip, then open Video Downloader.exe. Mac: pick Intel or Apple Silicon to match your chip. See the README for the first-launch security warning."

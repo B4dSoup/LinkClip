@@ -1,0 +1,22 @@
+Video Downloader includes these separate programs, unmodified:
+
+yt-dlp            https://github.com/yt-dlp/yt-dlp
+                  Source is public domain (Unlicense); the standalone program
+                  bundles GPLv3+ and other components. See yt-dlp-LICENSE.txt,
+                  yt-dlp-THIRD_PARTY_LICENSES.txt and GPL-3.0.txt.
+
+ffmpeg, ffprobe   https://ffmpeg.org
+                  GPL builds. See GPL-3.0.txt.
+                  Source code: https://ffmpeg.org/download.html
+                  Builds and build scripts:
+                    Windows, Linux: https://github.com/yt-dlp/FFmpeg-Builds
+                    Mac (Intel): https://evermeet.cx/ffmpeg/
+                    Mac (Apple Silicon): https://ffmpeg.martin-riedl.de
+
+deno              https://github.com/denoland/deno
+                  MIT license. See deno-LICENSE.txt.
+
+Python, Tcl/Tk and the PyInstaller bootloader are included under their own
+open-source licenses: https://docs.python.org/3/license.html,
+https://www.tcl-lang.org/software/tcltk/license.html,
+https://pyinstaller.org/en/stable/license.html

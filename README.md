@@ -1,0 +1,41 @@
+# Video Downloader
+
+Paste a video link, press Enter, and an MP4 (720p at most) is saved to your
+Downloads folder. Nothing else needs to be installed.
+
+Only download videos you have the right to download.
+
+## Opening it the first time
+
+The app isn't signed with a paid developer certificate, so your computer will
+warn you once.
+
+- **Windows:** right-click the zip, choose Extract All, and open
+  `Video Downloader.exe` from the extracted folder. Keep the folder together.
+  If SmartScreen appears, click More info, then Run anyway.
+- **Mac:** unzip and try to open the app. When it's blocked, go to System
+  Settings > Privacy & Security, scroll down, and click Open Anyway.
+  Choose the Intel or Apple Silicon download to match Apple menu > About This Mac.
+- **Linux (64-bit Intel/AMD):** extract the archive and run `Video Downloader`
+  inside the folder.
+
+The first launch takes longer because it unpacks its tools. The app checks for
+yt-dlp updates once a day when it opens.
+
+## Building it
+
+On GitHub: Actions > Build apps > Run workflow. The finished downloads appear
+under Releases.
+
+On your own computer, with Python 3.10 or newer that includes Tk:
+
+    python3 fetch_tools.py
+    python3 app.py
+
+## Changing the quality
+
+Edit `FORMAT` near the top of `app.py`, then build again.
+
+## Licenses
+
+See `licenses/NOTICES.txt`.
