@@ -15,7 +15,7 @@ YTDLP = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/"
 DENO = "https://github.com/denoland/deno/releases/latest/download/"
 FFMPEG = "https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/"
 FFMPEG_MAC_INTEL = "https://evermeet.cx/ffmpeg/"
-FFMPEG_MAC_ARM = "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/"
+FFMPEG_MAC_ARM = "https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1/"
 
 
 def fetch(url, name=None):
