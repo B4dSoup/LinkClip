@@ -1,4 +1,4 @@
-# Video Downloader
+# LinkClip
 
 Paste a video link, press Enter, and an MP4 (720p at most) is saved to your
 Downloads folder. Nothing else needs to be installed.
@@ -11,12 +11,18 @@ The app isn't signed with a paid developer certificate, so your computer will
 warn you once.
 
 - **Windows:** right-click the zip, choose Extract All, and open
-  `Video Downloader.exe` from the extracted folder. Keep the folder together.
+  `LinkClip.exe` from the extracted folder. Keep the folder together.
   If SmartScreen appears, click More info, then Run anyway.
 - **Mac:** unzip and try to open the app. When it's blocked, go to System
   Settings > Privacy & Security, scroll down, and click Open Anyway.
   Choose the Intel or Apple Silicon download to match Apple menu > About This Mac.
-- **Linux (64-bit Intel/AMD):** extract the archive and run `Video Downloader`
+  If Open Anyway isn't there, move the app to your Applications folder, run this
+  in Terminal, and open the app again. It clears the "downloaded from the
+  internet" flag for this app only:
+
+      xattr -dr com.apple.quarantine "/Applications/LinkClip.app"
+
+- **Linux (64-bit Intel/AMD):** extract the archive and run `LinkClip`
   inside the folder.
 
 The first launch takes longer because it unpacks its tools. The app checks for
@@ -34,7 +40,8 @@ On your own computer, with Python 3.10 or newer that includes Tk:
 
 ## Changing the quality
 
-Edit `FORMAT` near the top of `app.py`, then build again.
+Edit `FORMAT` near the top of `app.py`, then build again. `SORT` below it makes
+the app prefer H.264 video, which QuickTime can play.
 
 ## Licenses
 

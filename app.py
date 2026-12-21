@@ -1,4 +1,4 @@
-"""Video Downloader: paste a link, press Enter, get an MP4 in Downloads.
+"""LinkClip: paste a link, press Enter, get an MP4 in Downloads.
 
 The yt-dlp, ffmpeg, ffprobe and deno programs travel inside the app as
 tools.zip. On first launch they are unpacked into the user's app-data folder,
@@ -15,7 +15,7 @@ import time
 import zipfile
 from pathlib import Path
 
-APP_NAME = "Video Downloader"
+APP_NAME = "LinkClip"
 WINDOWS = sys.platform == "win32"
 MAC = sys.platform == "darwin"
 EXE = ".exe" if WINDOWS else ""
@@ -23,6 +23,9 @@ UPDATE_EVERY = 24 * 60 * 60  # seconds between yt-dlp update checks
 
 # Same choice as get-video.sh: 720p at most, video and audio merged.
 FORMAT = "bestvideo[height<=720]+bestaudio/best[height<=720]"
+# Among those, prefer H.264 video and AAC audio, which QuickTime can play.
+# Other formats are still used when a site doesn't offer these.
+SORT = "vcodec:h264,lang,quality,res,fps,hdr:12,acodec:aac"
 
 
 # ---------- folders ----------
@@ -137,7 +140,7 @@ def download_args(url, outdir):
         tool("yt-dlp"), "--ignore-config", "--encoding", "utf-8",
         "--ffmpeg-location", tool("ffmpeg").parent,
         "--js-runtimes", f"deno:{tool('deno')}",
-        "-f", FORMAT,
+        "-f", FORMAT, "-S", SORT,
         "--merge-output-format", "mp4",
         "-o", str(outdir).replace("%", "%%") + "/%(title)s.%(ext)s",
         "--no-playlist",

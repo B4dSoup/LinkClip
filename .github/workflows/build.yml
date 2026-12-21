@@ -30,15 +30,15 @@ jobs:
 
       - name: Package
         run: |
-          pyinstaller --noconfirm --windowed --name "Video Downloader" \
+          pyinstaller --noconfirm --windowed --name "LinkClip" \
             --add-data "tools.zip:." --add-data "licenses:licenses" app.py
 
       - name: Check that the packaged app can run every tool
         run: |
           case "${{ matrix.name }}" in
-            Windows) app="dist/Video Downloader/Video Downloader.exe" ;;
-            Linux)   app="dist/Video Downloader/Video Downloader" ;;
-            Mac*)    app="dist/Video Downloader.app/Contents/MacOS/Video Downloader" ;;
+            Windows) app="dist/LinkClip/LinkClip.exe" ;;
+            Linux)   app="dist/LinkClip/LinkClip" ;;
+            Mac*)    app="dist/LinkClip.app/Contents/MacOS/LinkClip" ;;
           esac
           code=0
           "$app" --self-test self-test.txt || code=$?
@@ -50,16 +50,16 @@ jobs:
           mkdir out
           case "${{ matrix.name }}" in
             Windows)
-              cp -r licenses "dist/Video Downloader/"
-              cd dist && 7z a "../out/Video-Downloader-Windows.zip" "Video Downloader" ;;
+              cp -r licenses "dist/LinkClip/"
+              cd dist && 7z a "../out/LinkClip-Windows.zip" "LinkClip" ;;
             Linux)
-              cp -r licenses "dist/Video Downloader/"
-              tar -C dist -czf out/Video-Downloader-Linux.tar.gz "Video Downloader" ;;
+              cp -r licenses "dist/LinkClip/"
+              tar -C dist -czf out/LinkClip-Linux.tar.gz "LinkClip" ;;
             Mac*)
-              rm -rf "dist/Video Downloader"  # PyInstaller leaves a loose copy here
-              mkdir "dist/Video Downloader"
-              mv "dist/Video Downloader.app" licenses "dist/Video Downloader/"
-              ditto -c -k --keepParent "dist/Video Downloader" "out/Video-Downloader-${{ matrix.name }}.zip" ;;
+              rm -rf "dist/LinkClip"  # PyInstaller leaves a loose copy here
+              mkdir "dist/LinkClip"
+              mv "dist/LinkClip.app" licenses "dist/LinkClip/"
+              ditto -c -k --keepParent "dist/LinkClip" "out/LinkClip-${{ matrix.name }}.zip" ;;
           esac
 
       - uses: actions/upload-artifact@v7
@@ -84,5 +84,5 @@ jobs:
         run: |
           gh release create "build-${{ github.run_number }}" out/* \
             --repo "${{ github.repository }}" --target "${{ github.sha }}" \
-            --title "Video Downloader (build ${{ github.run_number }})" \
-            --notes "Windows: extract the whole zip, then open Video Downloader.exe. Mac: pick Intel or Apple Silicon to match your chip. See the README for the first-launch security warning."
+            --title "LinkClip (build ${{ github.run_number }})" \
+            --notes "Windows: extract the whole zip, then open LinkClip.exe. Mac: pick Intel or Apple Silicon to match your chip. See the README for the first-launch security warning."
