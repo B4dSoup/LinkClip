@@ -1,7 +1,8 @@
 # LinkClip
 
-Paste a video link, press Enter, and an MP4 (720p at most) is saved to your
-Downloads folder. Nothing else needs to be installed.
+Paste a video link, press Enter, and an MP4 (720p where available) is saved to
+your Downloads folder. Tick **Audio only** to save just the sound as an M4A
+file. Nothing else needs to be installed.
 
 Only download videos you have the right to download.
 
@@ -38,10 +39,10 @@ On your own computer, with Python 3.10 or newer that includes Tk:
     python3 fetch_tools.py
     python3 app.py
 
-## Changing the quality
+## Changing the quality or audio type
 
-Edit `FORMAT` near the top of `app.py`, then build again. `SORT` below it makes
-the app prefer H.264 video, which QuickTime can play.
+Edit the settings near the top of `app.py`, then build again. For 1080p, change
+`res:720` to `res:1080`. For MP3 files, change `AUDIO_TYPE` to `"mp3"`.
 
 ## Licenses
 

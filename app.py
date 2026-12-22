@@ -21,11 +21,16 @@ MAC = sys.platform == "darwin"
 EXE = ".exe" if WINDOWS else ""
 UPDATE_EVERY = 24 * 60 * 60  # seconds between yt-dlp update checks
 
-# Same choice as get-video.sh: 720p at most, video and audio merged.
-FORMAT = "bestvideo[height<=720]+bestaudio/best[height<=720]"
-# Among those, prefer H.264 video and AAC audio, which QuickTime can play.
-# Other formats are still used when a site doesn't offer these.
-SORT = "vcodec:h264,lang,quality,res,fps,hdr:12,acodec:aac"
+# Video: H.264 (which QuickTime can play), as close to 720p as possible without
+# going over. "res" is the shorter side, so vertical videos work too. These are
+# preferences: if a site only offers something else, that is used instead.
+VIDEO_FORMAT = "bestvideo*+bestaudio/best"
+VIDEO_SORT = "vcodec:h264,lang,res:720,fps,hdr:12,acodec:aac"
+
+# Audio only: AAC is kept as is where offered; anything else is converted.
+AUDIO_FORMAT = "bestaudio/best"
+AUDIO_SORT = "lang,acodec:aac"
+AUDIO_TYPE = "m4a"  # or "mp3"
 
 
 # ---------- folders ----------
@@ -135,14 +140,23 @@ def update_ytdlp():
         stamp.touch()
 
 
-def download_args(url, outdir):
+def download_args(url, outdir, audio_only=False):
+    if audio_only:
+        # The separate name matters: some sites only offer a full video, which is
+        # downloaded, converted and deleted. It must never be a video you saved.
+        name = "%(title)s (audio).%(ext)s"
+        choice = ["-f", AUDIO_FORMAT, "-S", AUDIO_SORT,
+                  "--extract-audio", "--audio-format", AUDIO_TYPE]
+    else:
+        name = "%(title)s.%(ext)s"
+        choice = ["-f", VIDEO_FORMAT, "-S", VIDEO_SORT,
+                  "--merge-output-format", "mp4"]
     return [
         tool("yt-dlp"), "--ignore-config", "--encoding", "utf-8",
         "--ffmpeg-location", tool("ffmpeg").parent,
         "--js-runtimes", f"deno:{tool('deno')}",
-        "-f", FORMAT, "-S", SORT,
-        "--merge-output-format", "mp4",
-        "-o", str(outdir).replace("%", "%%") + "/%(title)s.%(ext)s",
+        *choice,
+        "-o", str(outdir).replace("%", "%%") + "/" + name,
         "--no-playlist",
         "--newline", "--progress-template",
         "download:@PROGRESS %(progress._percent_str)s",
@@ -175,15 +189,19 @@ def run_gui():
             ttk.Label(frame, text="Video URL").grid(row=0, column=0, sticky="w")
             self.url = ttk.Entry(frame, width=60)
             self.url.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+            self.audio_only = tk.BooleanVar(value=False)
+            self.toggle = ttk.Checkbutton(frame, text="Audio only",
+                                          variable=self.audio_only)
+            self.toggle.grid(row=1, column=1, padx=(10, 2), pady=(4, 0))
             self.button = ttk.Button(frame, text="Enter", command=self.submit)
-            self.button.grid(row=1, column=1, padx=(8, 0), pady=(4, 0))
+            self.button.grid(row=1, column=2, padx=(8, 0), pady=(4, 0))
             self.bar = ttk.Progressbar(frame, maximum=100)
-            self.bar.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(14, 4))
+            self.bar.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(14, 4))
             self.status = ttk.Label(frame, wraplength=560)
-            self.status.grid(row=3, column=0, columnspan=2, sticky="w")
+            self.status.grid(row=3, column=0, columnspan=3, sticky="w")
             self.log = scrolledtext.ScrolledText(frame, height=9, width=70,
                                                  state="disabled", wrap="word")
-            self.log.grid(row=4, column=0, columnspan=2, sticky="nsew", pady=(8, 0))
+            self.log.grid(row=4, column=0, columnspan=3, sticky="nsew", pady=(8, 0))
 
             self.url.bind("<Return>", lambda _e: self.submit())
             self.url.bind("<KP_Enter>", lambda _e: self.submit())
@@ -196,7 +214,8 @@ def run_gui():
             self.poll()
 
         def busy(self, on):
-            self.button.state(["disabled" if on else "!disabled"])
+            for widget in (self.button, self.toggle):
+                widget.state(["disabled" if on else "!disabled"])
 
         # Worker threads only put messages on the queue; Tk is touched in poll().
         def prepare(self):
@@ -220,14 +239,15 @@ def run_gui():
             self.log.delete("1.0", "end")
             self.log["state"] = "disabled"
             self.status["text"] = "Starting..."
-            threading.Thread(target=self.download, args=(url,), daemon=True).start()
+            threading.Thread(target=self.download,
+                             args=(url, self.audio_only.get()), daemon=True).start()
 
-        def download(self, url):
+        def download(self, url, audio_only):
             saved, last_error = None, None
             try:
                 outdir = downloads_dir()
                 outdir.mkdir(parents=True, exist_ok=True)
-                self.process = start(download_args(url, outdir))
+                self.process = start(download_args(url, outdir, audio_only))
                 if self.closing:
                     stop(self.process)
                 for line in self.process.stdout:
@@ -264,7 +284,7 @@ def run_gui():
                     self.log.see("end")
                     self.log["state"] = "disabled"
                 elif kind == "ready":
-                    self.status["text"] = f"Ready. Videos are saved to {downloads_dir()}"
+                    self.status["text"] = f"Ready. Files are saved to {downloads_dir()}"
                     self.busy(False)
                 elif kind == "broken":
                     self.status["text"] = value
