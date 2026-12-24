@@ -7,6 +7,7 @@ so yt-dlp can update itself there without rebuilding the app.
 import json
 import os
 import queue
+import random
 import re
 import shutil
 import signal
@@ -20,6 +21,7 @@ import zipfile
 from array import array
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import urlsplit
 
 APP_NAME = "LinkClip"
 WINDOWS = sys.platform == "win32"
@@ -40,6 +42,30 @@ AUDIO_TYPE = "m4a"  # or "mp3"
 
 SEARCH_RESULTS = 20  # how many videos a YouTube search lists
 QUEUE_LIMIT = 10  # unfinished downloads, counting the one in progress
+YOUTUBE_PAUSE = (5, 10)  # seconds to wait between YouTube downloads, at random
+
+# Browsers whose YouTube sign-in can be used, by the name yt-dlp knows them by.
+BROWSERS = {"Firefox": "firefox", "Chrome": "chrome", "Edge": "edge", "Brave": "brave"}
+if MAC:
+    BROWSERS["Safari"] = "safari"
+
+# Shown in a small window each time the app opens.
+SIGNIN_NOTICE = (
+    ("Why it's used",
+     "YouTube sometimes refuses a download until you sign in, to check that you're not "
+     "a bot. Using your sign-in lets LinkClip download as you."),
+    ("How it's used",
+     "It's optional, and off unless you choose a browser on the Settings tab. LinkClip "
+     "then reads the sign-in that browser has already saved on this computer, each time "
+     "it downloads from YouTube. It isn't used for other sites."),
+    ("What's saved",
+     "Only the name of the browser you chose. LinkClip never sees your password, doesn't "
+     "keep a copy of your sign-in, and sends nothing to LinkClip's developer."),
+    ("Good to know",
+     "YouTube may suspend an account that is used for downloading, temporarily or for "
+     "good. Consider using a separate account. You can turn this off at any time on the "
+     "Settings tab."),
+)
 
 # What the Player tab lists, and the names yt-dlp gives to unfinished pieces.
 MEDIA_TYPES = {".mp4", ".m4v", ".mov", ".mkv", ".webm", ".m4a", ".mp3", ".aac",
@@ -77,6 +103,25 @@ def data_dir():
 
 def tool(name):
     return data_dir() / "tools" / (name + EXE)
+
+
+# ---------- settings ----------
+
+def load_browser():
+    """The browser whose YouTube sign-in to use, or None."""
+    try:
+        text = (data_dir() / "settings.json").read_text(encoding="utf-8")
+        name = json.loads(text).get("browser")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return name if name in BROWSERS else None
+
+
+def save_browser(name):
+    """Only the browser's name is kept: never a password or a cookie."""
+    data_dir().mkdir(parents=True, exist_ok=True)
+    (data_dir() / "settings.json").write_text(json.dumps({"browser": name}),
+                                              encoding="utf-8")
 
 
 # ---------- running the bundled programs ----------
@@ -159,7 +204,35 @@ def update_ytdlp():
         stamp.touch()
 
 
-def download_args(url, outdir, audio_only=False):
+def is_youtube(url):
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host == "youtu.be" or ("." + host).endswith((".youtube.com",
+                                                        ".youtube-nocookie.com"))
+
+
+def explain_block(error, browser):
+    """Plain words for errors that would hit every YouTube download, else None."""
+    text = (error or "").lower().replace("\u2019", "'")
+    # Errors about one video (its age limit, say) mention cookies too; skip those.
+    if browser and re.search(r"cookies? database|failed to load cookies|dpapi", text):
+        hint = ("Close it and try again, or use Firefox." if browser != "Firefox" else
+                "Check that you have signed in to YouTube with it.")
+        return f"LinkClip couldn't read your YouTube sign-in from {browser}. {hint}"
+    if "not a bot" in text:
+        if browser:
+            return ("YouTube is still asking for a sign-in. Check that you're signed in to "
+                    f"YouTube in {browser}, or wait a while and try again.")
+        return ("YouTube wants a sign-in to check you're not a bot. Wait a while and try "
+                "again, or choose your browser on the Settings tab.")
+    if "try again later" in text or "http error 429" in text:
+        return "YouTube says there were too many downloads. Wait an hour or so."
+    return None
+
+
+def download_args(url, outdir, audio_only=False, browser=None):
     if audio_only:
         # The separate name matters: some sites only offer a full video, which is
         # downloaded, converted and deleted. It must never be a video you saved.
@@ -170,8 +243,11 @@ def download_args(url, outdir, audio_only=False):
         name = "%(title)s.%(ext)s"
         choice = ["-f", VIDEO_FORMAT, "-S", VIDEO_SORT,
                   "--merge-output-format", "mp4"]
+    signin = []
+    if browser and is_youtube(url):  # sign-ins to other sites are left alone
+        signin = ["--cookies-from-browser", BROWSERS[browser]]
     return [
-        tool("yt-dlp"), "--ignore-config", "--encoding", "utf-8",
+        tool("yt-dlp"), "--ignore-config", "--encoding", "utf-8", *signin,
         "--ffmpeg-location", tool("ffmpeg").parent,
         "--js-runtimes", f"deno:{tool('deno')}",
         *choice,
@@ -448,6 +524,7 @@ class Speaker:
 
 def run_gui():
     import tkinter as tk
+    from tkinter import font as tkfont
     from tkinter import scrolledtext, ttk
 
     class Search:
@@ -897,6 +974,93 @@ def run_gui():
             if self.speaker is not None:
                 self.speaker.close()
 
+    class Settings:
+        """The Settings tab."""
+        OFF = "Off"
+
+        def __init__(self, parent):
+            self.browser = load_browser()
+            self.frame = frame = ttk.Frame(parent, padding=16)
+            ttk.Label(frame, text="Use my YouTube sign-in from").grid(
+                row=0, column=0, sticky="w")
+            self.choice = ttk.Combobox(frame, state="readonly", width=14,
+                                       values=[self.OFF, *BROWSERS])
+            self.choice.set(self.browser or self.OFF)
+            self.choice.grid(row=0, column=1, sticky="w", padx=(10, 0))
+            self.choice.bind("<<ComboboxSelected>>", lambda _e: self.changed())
+            self.status = ttk.Label(frame)
+            self.status.grid(row=1, column=0, columnspan=2, sticky="w", pady=(10, 0))
+            notes = [
+                "Sign in to YouTube in that browser first. LinkClip then uses that sign-in "
+                "for every YouTube download.",
+                "YouTube may suspend an account that is used for downloading, "
+                "temporarily or for good. Consider using a separate account.",
+                "Only the browser's name is saved here, never your password or cookies.",
+            ]
+            if WINDOWS:
+                notes.append("On Windows, Firefox works best. Chrome, Edge and Brave often "
+                             "don't let other programs read their sign-ins.")
+            if MAC:
+                notes.append("Safari only works if LinkClip has Full Disk Access in "
+                             "System Settings > Privacy & Security.")
+            for row, note in enumerate(notes, 2):
+                ttk.Label(frame, text=note, wraplength=560, justify="left").grid(
+                    row=row, column=0, columnspan=2, sticky="w", pady=(12, 0))
+            self.show()
+
+        def show(self):
+            self.status["text"] = (f"On: using your sign-in from {self.browser}."
+                                   if self.browser else "Off: downloading without a sign-in.")
+
+        def changed(self):
+            name = self.choice.get()
+            self.browser = name if name in BROWSERS else None
+            self.choice.selection_clear()
+            self.show()
+            try:
+                save_browser(self.browser)
+            except OSError as error:
+                self.status["text"] += f" (couldn't be saved for next time: {error})"
+
+    def show_signin_notice(root, browser, focus_after):
+        """Explain how the YouTube sign-in is used. Returns the window."""
+        top = tk.Toplevel(root)
+        top.withdraw()  # until it is in place
+        top.title("Your YouTube sign-in")
+        top.resizable(False, False)
+        top.transient(root)
+
+        def close():
+            top.destroy()
+            focus_after.focus_set()
+
+        top.protocol("WM_DELETE_WINDOW", close)
+        frame = ttk.Frame(top, padding=20)
+        frame.pack(fill="both", expand=True)
+        bold = tkfont.nametofont("TkDefaultFont").copy()
+        bold.configure(weight="bold")
+        top.bold = bold  # Tk forgets fonts that nothing refers to
+        state = f"On, using {browser}" if browser else "Off"
+        ttk.Label(frame, text=f"YouTube sign-in is currently: {state}", font=bold).pack(
+            anchor="w")
+        for heading, text in SIGNIN_NOTICE:
+            ttk.Label(frame, text=heading, font=bold).pack(anchor="w", pady=(12, 2))
+            ttk.Label(frame, text=text, wraplength=440, justify="left").pack(anchor="w")
+        okay = ttk.Button(frame, text="Okay", command=close)
+        okay.pack(anchor="e", pady=(18, 0))
+        for key in ("<Return>", "<KP_Enter>", "<Escape>"):
+            top.bind(key, lambda _e: close())
+
+        root.update_idletasks()
+        x = root.winfo_rootx() + (root.winfo_width() - top.winfo_reqwidth()) // 2
+        y = root.winfo_rooty() + (root.winfo_height() - top.winfo_reqheight()) // 2
+        top.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        top.deiconify()
+        top.wait_visibility()
+        top.grab_set()  # the main window waits for Okay
+        okay.focus_set()
+        return top
+
     class App:
         def __init__(self, root):
             self.root = root
@@ -906,6 +1070,9 @@ def run_gui():
             self.items = {}  # queue row -> its download, in order
             self.current = None  # the row being downloaded
             self.finished = []  # outcomes since the queue last stood empty
+            self.held = False  # YouTube is refusing: wait for the Resume button
+            self.pause_timer = None  # set during the wait between downloads
+            self.youtube_ended = None  # when the last YouTube download ended
 
             root.title(APP_NAME)
             root.minsize(640, 480)
@@ -918,6 +1085,8 @@ def run_gui():
             self.tabs.add(self.search.frame, text="Search")
             self.player = Player(self.tabs)
             self.tabs.add(self.player.frame, text="Player")
+            self.settings = Settings(self.tabs)
+            self.tabs.add(self.settings.frame, text="Settings")
             self.tabs.bind("<<NotebookTabChanged>>", lambda _e: self.tab_changed())
             frame.columnconfigure(0, weight=1)
             frame.rowconfigure(4, weight=1)
@@ -955,11 +1124,13 @@ def run_gui():
             buttons.columnconfigure(0, weight=1)
             self.count = ttk.Label(buttons)
             self.count.grid(row=0, column=0, sticky="w")
+            self.resume_button = ttk.Button(buttons, text="Resume", command=self.resume)
+            self.resume_button.grid(row=0, column=1, padx=(8, 0))
             self.remove_button = ttk.Button(buttons, text="Remove", command=self.remove)
-            self.remove_button.grid(row=0, column=1, padx=(8, 0))
+            self.remove_button.grid(row=0, column=2, padx=(8, 0))
             self.clear_button = ttk.Button(buttons, text="Clear finished",
                                            command=self.clear_finished)
-            self.clear_button.grid(row=0, column=2, padx=(8, 0))
+            self.clear_button.grid(row=0, column=3, padx=(8, 0))
 
             self.log = scrolledtext.ScrolledText(frame, height=7, width=70,
                                                  state="disabled", wrap="word")
@@ -975,6 +1146,10 @@ def run_gui():
             self.status["text"] = "Getting ready (the first launch takes a little longer)..."
             threading.Thread(target=self.prepare, daemon=True).start()
             self.poll()
+            root.after(200, self.show_notice)  # once the main window is up
+
+        def show_notice(self):
+            self.notice = show_signin_notice(self.root, self.settings.browser, self.url)
 
         def refresh_player(self):
             if self.tabs.select() == str(self.player.frame):
@@ -1023,7 +1198,9 @@ def run_gui():
                                    values=("Audio" if audio_only else "Video", "Waiting"))
             self.items[row] = {"url": url, "audio_only": audio_only, "state": "waiting"}
             self.list.see(row)
-            if self.current is None:
+            if self.held:
+                self.status["text"] = "Added. The queue is paused: click Resume to go on."
+            elif self.current is None and self.pause_timer is None:
                 self.finished = []
                 self.log["state"] = "normal"
                 self.log.delete("1.0", "end")
@@ -1031,45 +1208,95 @@ def run_gui():
                 self.start_next()
             return None
 
+        def next_waiting(self):
+            return next((row for row, item in self.items.items()
+                         if item["state"] == "waiting"), None)
+
         def start_next(self):
-            self.current = next((row for row, item in self.items.items()
-                                 if item["state"] == "waiting"), None)
-            if self.current is None:
+            """Start the next download, after a pause if YouTube needs one."""
+            self.pause_timer = None
+            row = self.next_waiting()
+            if row is None:
+                self.show_summary()
+                return
+            if is_youtube(self.items[row]["url"]) and self.youtube_ended is not None:
+                wait = (random.uniform(*YOUTUBE_PAUSE)
+                        - (time.monotonic() - self.youtube_ended))
+                if wait > 0:
+                    self.bar["value"] = 0
+                    self.status["text"] = ("Pausing a few seconds before the next download, "
+                                           "so YouTube is less likely to block you...")
+                    self.pause_timer = self.root.after(int(wait * 1000), self.begin)
+                    return
+            self.begin()
+
+        def begin(self):
+            self.pause_timer = None
+            self.current = self.next_waiting()
+            if self.current is None:  # it was removed during the pause
+                self.show_summary()
                 return
             item = self.items[self.current]
             item["state"] = "active"
             self.list.set(self.current, "state", "Starting...")
             self.bar["value"] = 0
             self.status["text"] = "Starting..."
-            threading.Thread(target=self.download,
-                             args=(item["url"], item["audio_only"]), daemon=True).start()
+            threading.Thread(target=self.download, daemon=True, args=(
+                item["url"], item["audio_only"], self.settings.browser)).start()
 
         def finish(self, kind, text):
             """The current download ended: note how, then start the next one."""
-            self.items[self.current]["state"] = kind
-            self.list.set(self.current, "state", {
+            row, self.current = self.current, None
+            item = self.items[row]
+            if is_youtube(item["url"]):
+                self.youtube_ended = time.monotonic()
+            if kind == "blocked":
+                # The rest would fail the same way, so keep them all for later.
+                item["state"] = "waiting"
+                self.list.set(row, "state", "Waiting (blocked)")
+                self.held = True
+                self.bar["value"] = 0
+                self.status["text"] = text + " Then click Resume."
+                return
+            item["state"] = kind
+            self.list.set(row, "state", {
                 "done": "Done", "exists": "Name already exists"}.get(kind, "Failed"))
-            self.finished.append(kind)
+            self.finished.append((kind, text))
             self.refresh_player()
             self.start_next()
-            if self.current is None:
-                self.bar["value"] = 0 if kind == "failed" else 100
-                total, failed = len(self.finished), self.finished.count("failed")
-                skipped = self.finished.count("exists")
-                if total > 1:
-                    text = f"Queue finished: {total - failed - skipped} saved"
-                    if skipped:
-                        text += f", {skipped} not saved (name already exists)"
-                    if failed:
-                        text += f", {failed} failed (details below)"
-                    text += "."
-                self.status["text"] = text
+
+        def show_summary(self):
+            """The queue is empty: say how it went."""
+            if not self.finished:
+                self.status["text"] = "The queue is empty."
+                return
+            kinds = [kind for kind, _ in self.finished]
+            self.bar["value"] = 0 if kinds[-1] == "failed" else 100
+            total, failed = len(kinds), kinds.count("failed")
+            skipped = kinds.count("exists")
+            text = self.finished[-1][1]
+            if total > 1:
+                text = f"Queue finished: {total - failed - skipped} saved"
+                if skipped:
+                    text += f", {skipped} not saved (name already exists)"
+                if failed:
+                    text += f", {failed} failed (details below)"
+                text += "."
+            self.status["text"] = text
+
+        def resume(self):
+            if self.held:
+                self.held = False
+                self.start_next()
 
         def remove(self):
             for row in self.list.selection():
                 if row != self.current:
                     self.list.delete(row)
                     del self.items[row]
+            if self.held and self.next_waiting() is None:
+                self.held = False
+                self.show_summary()
 
         def clear_finished(self):
             for row, item in list(self.items.items()):
@@ -1077,12 +1304,13 @@ def run_gui():
                     self.list.delete(row)
                     del self.items[row]
 
-        def download(self, url, audio_only):
+        def download(self, url, audio_only, browser):
             saved, last_error, existing = None, None, set()
             try:
                 outdir = downloads_dir()
                 outdir.mkdir(parents=True, exist_ok=True)
-                self.process = start(download_args(url, outdir, audio_only))
+                self.process = start(
+                    download_args(url, outdir, audio_only, browser))
                 if self.closing:
                     stop(self.process)
                 for line in self.process.stdout:
@@ -1107,6 +1335,8 @@ def run_gui():
                 elif code == 0:
                     text = f"Done. Saved to {saved}" if saved else "Done."
                     self.messages.put(("done", text))
+                elif is_youtube(url) and explain_block(last_error, browser):
+                    self.messages.put(("blocked", explain_block(last_error, browser)))
                 else:
                     self.messages.put(("failed", last_error or f"Failed (code {code})."))
             except Exception as error:
@@ -1138,6 +1368,7 @@ def run_gui():
                 else:
                     self.finish(kind, value)
             self.count["text"] = f"{len(self.unfinished())} of {QUEUE_LIMIT} in the queue"
+            self.resume_button.state(["!disabled" if self.held else "disabled"])
             removable = any(row != self.current for row in self.list.selection())
             self.remove_button.state(["!disabled" if removable else "disabled"])
             clearable = len(self.items) > len(self.unfinished())

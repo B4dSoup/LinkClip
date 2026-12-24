@@ -42,6 +42,20 @@ warn you once.
 The first launch takes longer because it unpacks its tools. The app checks for
 yt-dlp updates once a day when it opens.
 
+## If YouTube asks you to sign in
+
+YouTube sometimes refuses downloads until you sign in. LinkClip then pauses the
+queue and keeps your videos in it. Turn off any VPN, wait a while, and click
+**Resume**. LinkClip also waits 5 to 10 seconds between YouTube downloads to
+make this less likely.
+
+If it keeps happening, sign in to YouTube in your browser, then choose that
+browser on the **Settings** tab. LinkClip remembers the choice and uses that
+sign-in for every YouTube download. It saves only the browser's name, never your
+password or cookies. YouTube may suspend accounts used for downloading, so
+consider a separate account. On Windows, Firefox works best. A short explanation of
+this appears each time the app opens.
+
 ## Building it
 
 On GitHub: Actions > Build apps > Run workflow. The finished downloads appear
