@@ -1,4 +1,4 @@
-LinkClip includes these separate programs, unmodified:
+LinkClip includes these separate programs and libraries, unmodified:
 
 yt-dlp            https://github.com/yt-dlp/yt-dlp
                   Source is public domain (Unlicense); the standalone program
@@ -16,7 +16,11 @@ ffmpeg, ffprobe   https://ffmpeg.org
 deno              https://github.com/denoland/deno
                   MIT license. See deno-LICENSE.txt.
 
+miniaudio         https://github.com/irmen/pyminiaudio
+                  MIT license. See miniaudio-LICENSE.txt.
+
 Python, Tcl/Tk and the PyInstaller bootloader are included under their own
 open-source licenses: https://docs.python.org/3/license.html,
 https://www.tcl-lang.org/software/tcltk/license.html,
 https://pyinstaller.org/en/stable/license.html
+So is cffi, which miniaudio uses: https://github.com/python-cffi/cffi

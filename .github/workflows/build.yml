@@ -25,12 +25,13 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
-      - run: pip install pyinstaller
+      - run: pip install pyinstaller miniaudio
       - run: python fetch_tools.py
 
       - name: Package
         run: |
           pyinstaller --noconfirm --windowed --name "LinkClip" \
+            --hidden-import _cffi_backend \
             --add-data "tools.zip:." --add-data "licenses:licenses" app.py
 
       - name: Check that the packaged app can run every tool

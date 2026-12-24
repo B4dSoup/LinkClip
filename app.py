@@ -4,15 +4,21 @@ The yt-dlp, ffmpeg, ffprobe and deno programs travel inside the app as
 tools.zip. On first launch they are unpacked into the user's app-data folder,
 so yt-dlp can update itself there without rebuilding the app.
 """
+import json
 import os
 import queue
+import re
 import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import webbrowser
 import zipfile
+from array import array
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 APP_NAME = "LinkClip"
@@ -31,6 +37,17 @@ VIDEO_SORT = "vcodec:h264,lang,res:720,fps,hdr:12,acodec:aac"
 AUDIO_FORMAT = "bestaudio/best"
 AUDIO_SORT = "lang,acodec:aac"
 AUDIO_TYPE = "m4a"  # or "mp3"
+
+SEARCH_RESULTS = 20  # how many videos a YouTube search lists
+QUEUE_LIMIT = 10  # unfinished downloads, counting the one in progress
+
+# What the Player tab lists, and the names yt-dlp gives to unfinished pieces.
+MEDIA_TYPES = {".mp4", ".m4v", ".mov", ".mkv", ".webm", ".m4a", ".mp3", ".aac",
+               ".opus", ".ogg", ".flac", ".wav"}
+UNFINISHED = re.compile(r"\.(f\d[\w-]*|temp)\.\w+$")
+MAX_PICTURE = 960 * 540  # pixels; bigger pictures are too slow for Tk to draw
+SOUND_RATE = 48000
+SOUND_DELAY = 0.1  # seconds of sound the speakers hold before playing it
 
 
 # ---------- folders ----------
@@ -76,7 +93,8 @@ def child_env():
     return env
 
 
-def start(args):
+def start(args, raw=False):
+    """Run a program. raw: its output is binary data, not lines of text."""
     options = {}
     if WINDOWS:
         options["creationflags"] = subprocess.CREATE_NO_WINDOW
@@ -84,7 +102,8 @@ def start(args):
         options["start_new_session"] = True
     return subprocess.Popen(
         [str(a) for a in args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT, encoding="utf-8", errors="replace",
+        stderr=subprocess.DEVNULL if raw else subprocess.STDOUT,
+        encoding=None if raw else "utf-8", errors=None if raw else "replace",
         env=child_env(), **options)
 
 
@@ -160,16 +179,723 @@ def download_args(url, outdir, audio_only=False):
         "--no-playlist",
         "--newline", "--progress-template",
         "download:@PROGRESS %(progress._percent_str)s",
-        "--no-quiet", "--print", "after_move:@SAVED %(filepath)s",
+        "--no-quiet", "--print", "before_dl:@TITLE %(title)s",
+        "--print", "after_move:@SAVED %(filepath)s",
         "--", url,
     ]
 
 
-# ---------- window ----------
+# ---------- searching YouTube ----------
+
+def search_args(query):
+    return [
+        tool("yt-dlp"), "--ignore-config", "--encoding", "utf-8",
+        "--flat-playlist",  # list the results without opening every video
+        "--print", "@RESULT %(.{id,title,channel,duration,view_count,live_status})j",
+        "--", f"ytsearch{SEARCH_RESULTS}:{query}",
+    ]
+
+
+def parse_result(line):
+    """Turn one @RESULT line into a video, or None if it can't be downloaded yet."""
+    video = json.loads(line[len("@RESULT"):])
+    # A live stream has no end, so downloading it would never finish.
+    if not video.get("id") or video.get("live_status") in ("is_live", "is_upcoming"):
+        return None
+    return video
+
+
+def video_url(video):
+    return "https://www.youtube.com/watch?v=" + video["id"]
+
+
+def length_text(seconds):
+    if seconds is None:
+        return ""
+    minutes, seconds = divmod(int(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}:{minutes:02}:{seconds:02}" if hours else f"{minutes}:{seconds:02}"
+
+
+def fetch_thumbnail(video_id, folder):
+    """Return the picture as PNG data (Tk can't read JPEG), or None."""
+    path = Path(folder) / f"{video_id}.png"
+    process = start([
+        tool("ffmpeg"), "-loglevel", "error", "-y", "-rw_timeout", "10000000",
+        "-i", f"https://i.ytimg.com/vi/{video_id}/mqdefault.jpg",
+        "-vf", "scale=112:63", "-frames:v", "1", path])
+    try:
+        process.communicate(timeout=20)
+    except subprocess.TimeoutExpired:
+        stop(process)
+    return path.read_bytes() if process.returncode == 0 and path.exists() else None
+
+
+def open_in_browser(url):
+    if WINDOWS or MAC:
+        webbrowser.open(url)
+    else:
+        start(["xdg-open", url])  # start() keeps our library paths away from it
+
+
+# ---------- playing files ----------
+
+def media_files():
+    """Finished media in Downloads, newest first."""
+    found = []
+    try:
+        for path in downloads_dir().iterdir():
+            if (path.suffix.lower() in MEDIA_TYPES and not path.name.startswith(".")
+                    and not UNFINISHED.search(path.name)):
+                try:
+                    found.append((path.stat().st_mtime, path))
+                except OSError:
+                    pass  # it was just moved or deleted
+    except OSError:
+        pass
+    return [path for _, path in sorted(found, reverse=True)]
+
+
+def ratio(text, sign):
+    """Read a fraction such as 30000/1001 or 16:9. Unknown ones give 0."""
+    top, _, bottom = (text or "").partition(sign)
+    try:
+        return float(top) / float(bottom or 1)
+    except (ValueError, ZeroDivisionError):
+        return 0
+
+
+def probe(path):
+    process = start([
+        tool("ffprobe"), "-v", "error", "-show_entries",
+        "format=duration:stream=codec_type,avg_frame_rate,width,height,sample_aspect_ratio"
+        ":stream_disposition=attached_pic:stream_side_data=rotation",
+        "-of", "json", path])
+    output, _ = process.communicate(timeout=60)
+    if process.returncode:
+        raise RuntimeError("this file can't be read")
+    data = json.loads(output[output.index("{"):])
+    info = {"duration": float(data.get("format", {}).get("duration") or 0),
+            "fps": None, "shape": None, "sound": False}
+    for stream in data.get("streams", []):
+        if stream.get("codec_type") == "audio":
+            info["sound"] = True
+        elif (stream.get("codec_type") == "video" and info["fps"] is None
+                and not stream.get("disposition", {}).get("attached_pic")):  # cover art
+            rate = ratio(stream.get("avg_frame_rate"), "/")
+            info["fps"] = min(rate, 30) if rate > 0 else 25
+            shape = stream["width"] / stream["height"]
+            shape *= ratio(stream.get("sample_aspect_ratio"), ":") or 1
+            for extra in stream.get("side_data_list", []):
+                if int(extra.get("rotation", 0)) % 180:  # filmed sideways
+                    shape = 1 / shape
+            info["shape"] = shape  # width over height, as shown
+    if info["fps"] is None and not info["sound"]:
+        raise RuntimeError("there is nothing to play in this file")
+    return info
+
+
+class Playback:
+    """One run of a file from a given position; seeking starts a new one.
+
+    ffmpeg decodes pictures and sound into two short queues. The sound that has
+    been played is the clock, and pictures are shown (or skipped) to match it.
+    Without sound, the computer's clock is used.
+    """
+    def __init__(self, path, position, info, size, use_sound, volume):
+        self.begin = self.base = position
+        self.mark = None  # when self.base was true; None while standing still
+        self.fps, self.size, self.volume = info["fps"], size, volume
+        self.paused = True
+        self.stopped = False
+        self.primed = self.fps is None  # sound waits for the first picture
+        self.count = 0  # pictures taken from the queue
+        self.waiting = None  # the next picture, not due yet
+        self.played, self.left = 0, b""
+        self.picture_end = None if self.fps else 0.0
+        self.sound_end = None if use_sound else 0.0
+        self.use_sound = use_sound
+        self.pictures, self.sound = queue.Queue(8), queue.Queue(24)
+        self.processes = []
+        source = [tool("ffmpeg"), "-v", "error", "-ss", f"{position:.3f}", "-i", path]
+        if self.fps:
+            w, h = size
+            shape = (f"fps={self.fps:.4f}:start_time=0,scale=iw*sar:ih,"
+                     f"scale={w}:{h}:force_original_aspect_ratio=decrease,"
+                     f"format=rgb24,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1")
+            self.run([*source, "-map", "0:V:0", "-vf", shape, "-f", "rawvideo", "pipe:1"],
+                     w * h * 3, self.pictures)
+        if use_sound:
+            self.run([*source, "-map", "0:a:0", "-af", "aresample=async=1:first_pts=0",
+                      "-f", "s16le", "-ac", "2", "-ar", str(SOUND_RATE), "pipe:1"],
+                     16384, self.sound)
+
+    def run(self, args, size, into):
+        process = start(args, raw=True)
+        self.processes.append(process)
+        threading.Thread(target=self.pump, args=(process, size, into), daemon=True).start()
+
+    def pump(self, process, size, into):
+        data = True
+        while data and not self.stopped:
+            data = process.stdout.read(size)
+            while not self.stopped:
+                try:
+                    into.put(data, timeout=0.2)  # empty data marks the end
+                    break
+                except queue.Full:
+                    pass
+        process.stdout.close()
+        process.wait()
+
+    def position(self):
+        base, mark = self.base, self.mark
+        if mark is None:
+            return base
+        passed = time.monotonic() - mark
+        # Between two requests for sound the clock runs on, but not for long.
+        return max(self.begin, base + (min(passed, 0.15) if self.use_sound else passed))
+
+    def pause(self, on):
+        self.base = self.position()
+        self.paused = on
+        self.mark = None
+        if not on and self.primed and not self.use_sound:
+            self.mark = time.monotonic()
+
+    def picture(self):
+        """The picture to show now, or None if the last one still holds."""
+        due = None
+        while self.picture_end is None:
+            if self.waiting is None:
+                try:
+                    self.waiting = self.pictures.get_nowait()
+                except queue.Empty:
+                    break
+                if len(self.waiting) < self.size[0] * self.size[1] * 3:
+                    self.picture_end = time.monotonic()
+                    break
+            if self.begin + self.count / self.fps > self.position():
+                break
+            due, self.waiting = self.waiting, None
+            self.count += 1
+        if not self.primed and (self.count or self.picture_end is not None):
+            self.primed = True
+            self.pause(self.paused)  # starts the clock if there is no sound
+        return due
+
+    def take_sound(self, frames):
+        """Called by the sound library, on its own thread."""
+        wanted = frames * 4  # two channels of two bytes
+        if self.paused or self.stopped or not self.primed:
+            return bytes(wanted)
+        data = self.left
+        while len(data) < wanted and self.sound_end is None:
+            try:
+                chunk = self.sound.get_nowait()
+            except queue.Empty:
+                break
+            if not chunk:
+                self.sound_end = time.monotonic()
+            data += chunk
+        data, self.left = data[:wanted], data[wanted:]
+        # Silence after the end still counts: the pictures may go on longer.
+        self.played += frames if self.sound_end is not None else len(data) // 4
+        self.base = self.begin + self.played / SOUND_RATE - SOUND_DELAY
+        self.mark = time.monotonic()
+        if self.volume < 1:
+            samples = array("h", data[:len(data) // 2 * 2])
+            data = array("h", [int(s * self.volume) for s in samples]).tobytes()
+        return data + bytes(wanted - len(data))
+
+    def ended(self):
+        if self.picture_end is None or self.sound_end is None or self.left:
+            return False
+        return time.monotonic() - max(self.picture_end, self.sound_end) > 2 * SOUND_DELAY
+
+    def stop(self):
+        self.stopped = True
+        for process in self.processes:
+            if process.poll() is None:
+                process.kill()
+
+
+class Speaker:
+    def __init__(self):
+        import miniaudio
+        self.device = miniaudio.PlaybackDevice(
+            output_format=miniaudio.SampleFormat.SIGNED16, nchannels=2,
+            sample_rate=SOUND_RATE, buffersize_msec=int(SOUND_DELAY * 1000))
+
+    def play(self, playback):
+        def feed():
+            frames = yield b""
+            while True:
+                frames = yield playback.take_sound(frames)
+        self.device.stop()
+        feeder = feed()
+        next(feeder)
+        self.device.start(feeder)
+
+    def stop(self):
+        self.device.stop()
+
+    def close(self):
+        self.device.close()
+
+
+# ---------- windows ----------
 
 def run_gui():
     import tkinter as tk
     from tkinter import scrolledtext, ttk
+
+    class SearchWindow:
+        def __init__(self, app):
+            self.app = app
+            self.messages = queue.Queue()
+            self.process = None
+            self.search_id = 0  # results from an older search are ignored
+            self.videos = {}
+            self.images = {}  # Tk forgets pictures that nothing refers to
+
+            self.top = top = tk.Toplevel(app.root)
+            top.title("Search YouTube")
+            top.geometry("860x560")
+            top.minsize(600, 320)
+            frame = ttk.Frame(top, padding=16)
+            frame.pack(fill="both", expand=True)
+            frame.columnconfigure(0, weight=1)
+            frame.rowconfigure(1, weight=1)
+
+            self.query = ttk.Entry(frame)
+            self.query.grid(row=0, column=0, sticky="ew")
+            ttk.Button(frame, text="Search", command=self.search).grid(
+                row=0, column=1, columnspan=2, sticky="e", padx=(8, 0))
+
+            ttk.Style(top).configure("Search.Treeview", rowheight=69)
+            self.list = ttk.Treeview(frame, style="Search.Treeview", selectmode="extended",
+                                     columns=("channel", "length", "views"))
+            for column, text, width, anchor in (
+                    ("#0", "Video", 460, "w"), ("channel", "Channel", 150, "w"),
+                    ("length", "Length", 70, "e"), ("views", "Views", 110, "e")):
+                self.list.heading(column, text=text, anchor=anchor)
+                self.list.column(column, width=width, anchor=anchor,
+                                 stretch=column in ("#0", "channel"))
+            self.list.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(10, 8))
+            scroll = ttk.Scrollbar(frame, command=self.list.yview)
+            scroll.grid(row=1, column=2, sticky="ns", pady=(10, 8))
+            self.list["yscrollcommand"] = scroll.set
+
+            bottom = ttk.Frame(frame)
+            bottom.grid(row=2, column=0, columnspan=3, sticky="ew")
+            bottom.columnconfigure(0, weight=1)
+            self.status = ttk.Label(bottom, text="Type what you're looking for.")
+            self.status.grid(row=0, column=0, sticky="w")
+            self.watch_button = ttk.Button(bottom, text="Watch in browser",
+                                           command=self.watch)
+            self.watch_button.grid(row=0, column=1, padx=(8, 0))
+            self.download_button = ttk.Button(bottom, text="Add to queue",
+                                              command=self.download)
+            self.download_button.grid(row=0, column=2, padx=(8, 0))
+
+            self.query.bind("<Return>", lambda _e: self.search())
+            self.query.bind("<KP_Enter>", lambda _e: self.search())
+            self.list.bind("<Return>", lambda _e: self.download())
+            self.list.bind("<Double-1>", self.double_click)
+            self.query.focus_set()
+            top.protocol("WM_DELETE_WINDOW", self.close)
+            self.poll()
+
+        def selected(self):
+            return [self.videos[video_id] for video_id in self.list.selection()]
+
+        def search(self):
+            query = self.query.get().strip()
+            if not query:
+                return
+            stop(self.process)
+            self.process = None
+            self.search_id += 1
+            self.list.delete(*self.list.get_children())
+            self.videos.clear()
+            self.images.clear()
+            self.status["text"] = "Searching..."
+            threading.Thread(target=self.run_search, args=(self.search_id, query),
+                             daemon=True).start()
+
+        # Like App, worker threads only put messages on the queue.
+        def run_search(self, search_id, query):
+            videos, last_error = [], None
+            try:
+                process = start(search_args(query))
+                self.process = process
+                if search_id != self.search_id:
+                    stop(process)
+                for line in process.stdout:
+                    line = line.strip()
+                    if line.startswith("@RESULT"):
+                        video = parse_result(line)
+                        if video:
+                            videos.append(video)
+                            self.messages.put((search_id, "video", video))
+                    elif line.startswith("ERROR:"):
+                        last_error = line
+                code = process.wait()
+                if videos:
+                    text = f"{len(videos)} videos found."
+                elif code:
+                    text = "Search failed. " + (last_error or f"(code {code})")
+                else:
+                    text = "Nothing found."
+                self.messages.put((search_id, "status", text))
+                self.load_thumbnails(search_id, videos)
+            except Exception as error:
+                self.messages.put((search_id, "status", f"Search failed: {error}"))
+
+        def load_thumbnails(self, search_id, videos):
+            """Pictures are a bonus: a missing one just leaves a gap."""
+            def load(video):
+                if search_id == self.search_id:
+                    data = fetch_thumbnail(video["id"], folder)
+                    if data:
+                        self.messages.put((search_id, "image", (video["id"], data)))
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+                with ThreadPoolExecutor(4) as pool:
+                    list(pool.map(load, videos))
+
+        def poll(self):
+            while not self.messages.empty():
+                search_id, kind, value = self.messages.get()
+                if search_id != self.search_id:
+                    continue
+                if kind == "video":
+                    if value["id"] in self.videos:
+                        continue
+                    self.videos[value["id"]] = value
+                    views = value.get("view_count")
+                    self.list.insert("", "end", iid=value["id"],
+                                     text=" " + (value.get("title") or "(no title)"),
+                                     values=(value.get("channel") or "",
+                                             length_text(value.get("duration")),
+                                             "" if views is None else f"{views:,}"))
+                elif kind == "image":
+                    video_id, data = value
+                    try:
+                        self.images[video_id] = tk.PhotoImage(master=self.top, data=data)
+                        self.list.item(video_id, image=self.images[video_id])
+                    except tk.TclError:
+                        pass
+                else:
+                    self.status["text"] = value if len(value) < 90 else value[:87] + "..."
+            chosen = len(self.selected())
+            self.watch_button.state(["!disabled" if chosen == 1 else "disabled"])
+            self.download_button.state(["!disabled" if chosen else "disabled"])
+            self.timer = self.top.after(100, self.poll)
+
+        def double_click(self, event):
+            if self.list.identify_row(event.y):  # not the headings
+                self.download()
+
+        def download(self):
+            videos = self.selected()
+            if not videos:
+                return
+            added, problem = 0, None
+            for video in videos:
+                refused = self.app.enqueue(video_url(video), video.get("title"))
+                if refused:
+                    problem = refused
+                else:
+                    added += 1
+            text = f"Added {added} of {len(videos)}. {problem}" if problem else (
+                f"Added {added} to the queue.")
+            self.status["text"] = problem if problem and len(videos) == 1 else text
+
+        def watch(self):
+            videos = self.selected()
+            if len(videos) != 1:
+                return
+            try:
+                open_in_browser(video_url(videos[0]))
+            except Exception as error:
+                self.status["text"] = f"Couldn't open the browser: {error}"
+
+        def close(self):
+            self.search_id += 1
+            stop(self.process)
+            self.top.after_cancel(self.timer)
+            self.top.destroy()
+            self.app.search_window = None
+
+    class Player:
+        """The Player tab."""
+        def __init__(self, parent):
+            self.messages = queue.Queue()
+            self.files = {}  # list row -> path
+            self.path = self.info = self.playback = None
+            self.open_id = 0  # a file that is still opening is ignored if replaced
+            self.speaker = None
+            self.speaker_problem = None
+            self.dragging = False
+            self.image = self.resize_timer = None
+
+            self.frame = frame = ttk.Frame(parent, padding=16)
+            frame.columnconfigure(0, weight=1)
+            frame.rowconfigure(0, weight=1)
+            panes = ttk.PanedWindow(frame, orient="horizontal")
+            panes.grid(row=0, column=0, sticky="nsew")
+
+            side = ttk.Frame(panes)
+            side.columnconfigure(0, weight=1)
+            side.rowconfigure(0, weight=1)
+            self.list = ttk.Treeview(side, selectmode="browse", height=8)
+            self.list.heading("#0", text="In your Downloads folder", anchor="w")
+            self.list.column("#0", width=230)
+            self.list.grid(row=0, column=0, sticky="nsew")
+            scroll = ttk.Scrollbar(side, command=self.list.yview)
+            scroll.grid(row=0, column=1, sticky="ns")
+            self.list["yscrollcommand"] = scroll.set
+            panes.add(side, weight=1)
+
+            self.screen = tk.Canvas(panes, width=440, height=250, background="black",
+                                    highlightthickness=0)
+            panes.add(self.screen, weight=3)
+
+            controls = ttk.Frame(frame)
+            controls.grid(row=1, column=0, sticky="ew", pady=(10, 0))
+            controls.columnconfigure(1, weight=1)
+            self.play_button = ttk.Button(controls, text="Play", width=7,
+                                          command=self.toggle)
+            self.play_button.grid(row=0, column=0, padx=(0, 10))
+            self.seek_bar = ttk.Scale(controls, from_=0, to=1)
+            self.seek_bar.grid(row=0, column=1, sticky="ew")
+            self.clock = ttk.Label(controls, text="0:00 / 0:00", width=17, anchor="center")
+            self.clock.grid(row=0, column=2, padx=6)
+            ttk.Label(controls, text="Volume").grid(row=0, column=3, padx=(4, 6))
+            self.volume = ttk.Scale(controls, from_=0, to=1, value=1, length=80,
+                                    command=self.set_volume)
+            self.volume.grid(row=0, column=4)
+            self.status = ttk.Label(frame, text="Double-click a file to play it.")
+            self.status.grid(row=2, column=0, sticky="w", pady=(8, 0))
+
+            self.list.bind("<Double-1>", self.double_click)
+            self.list.bind("<Return>", lambda _e: self.open_selected())
+            self.screen.bind("<Button-1>", self.click_screen)
+            self.screen.bind("<Configure>", self.resized)
+            for widget in (self.list, self.screen):
+                widget.bind("<space>", self.press_space)
+            self.screen.bind("<Left>", lambda _e: self.skip(-5))
+            self.screen.bind("<Right>", lambda _e: self.skip(5))
+            for event in ("<Button-1>", "<B1-Motion>", "<ButtonRelease-1>"):
+                self.seek_bar.bind(event, self.drag)
+            self.tick()
+
+        def refresh(self):
+            chosen = self.selected()
+            self.list.delete(*self.list.get_children())
+            self.files.clear()
+            for path in media_files():
+                row = self.list.insert("", "end", text=path.name)
+                self.files[row] = path
+                if path == chosen:
+                    self.list.selection_set(row)
+            if not self.files:
+                self.list.insert("", "end", text="Nothing here yet")
+
+        def selected(self):
+            rows = self.list.selection()
+            return self.files.get(rows[0]) if rows else None
+
+        def double_click(self, event):
+            if self.list.identify_row(event.y):
+                self.open_selected()
+
+        def click_screen(self, _event):
+            self.screen.focus_set()  # so that the keys work
+            self.toggle()
+
+        def press_space(self, _event):
+            self.toggle()
+            return "break"
+
+        def open_selected(self):
+            path = self.selected()
+            if path is None:
+                return
+            self.unload()
+            self.open_id += 1
+            self.status["text"] = f"Opening {path.name}..."
+            threading.Thread(target=self.load, args=(self.open_id, path),
+                             daemon=True).start()
+
+        def load(self, open_id, path):
+            try:
+                self.messages.put((open_id, path, probe(path), None))
+            except Exception as error:
+                self.messages.put((open_id, path, None, f"Can't play {path.name}: {error}"))
+
+        def loaded(self, path, info):
+            if info["sound"] and self.speaker is None:
+                try:
+                    self.speaker = Speaker()
+                    self.speaker_problem = None
+                except ImportError:
+                    self.speaker_problem = "no sound: run pip install miniaudio"
+                except Exception:
+                    self.speaker_problem = "no sound: no speakers were found"
+            silent = info["sound"] and self.speaker is None
+            if silent and not info["fps"]:
+                self.status["text"] = f"Can't play {path.name} ({self.speaker_problem})"
+                return
+            self.path, self.info = path, info
+            self.seek_bar["to"] = max(info["duration"], 0.1)
+            self.status["text"] = path.name + (
+                f" ({self.speaker_problem})" if silent else "")
+            if not info["fps"]:
+                self.show_note()
+            self.play_from(0)
+
+        def show_note(self):
+            """There is no picture to show for a sound file."""
+            self.screen.delete("all")
+            self.screen.create_text(
+                self.screen.winfo_width() // 2, self.screen.winfo_height() // 2,
+                text="\u266a\n" + self.path.stem, fill="white", justify="center",
+                width=max(self.screen.winfo_width() - 40, 100))
+
+        def picture_size(self):
+            """The largest size with the video's shape that fits the screen area."""
+            if not self.info["fps"]:
+                return None
+            shape = self.info["shape"]
+            h = min(self.screen.winfo_height(), self.screen.winfo_width() / shape,
+                    (MAX_PICTURE / shape) ** 0.5)
+            return max(round(h * shape) // 2 * 2, 16), max(round(h) // 2 * 2, 16)
+
+        def play_from(self, position, paused=False):
+            self.halt()
+            try:
+                self.playback = Playback(
+                    self.path, position, self.info, self.picture_size(),
+                    self.info["sound"] and self.speaker is not None,
+                    self.volume.get() ** 2)
+                self.set_paused(paused)
+            except Exception as error:
+                self.halt()
+                self.status["text"] = f"Can't play {self.path.name}: {error}"
+
+        def set_paused(self, on):
+            if self.playback.use_sound:
+                if on:
+                    self.speaker.stop()
+                else:
+                    self.speaker.play(self.playback)
+            self.playback.pause(on)
+            self.play_button["text"] = "Play" if on else "Pause"
+
+        def halt(self):
+            if self.playback is not None:
+                self.playback.stop()
+                if self.playback.use_sound:
+                    self.speaker.stop()
+                self.playback = None
+            self.play_button["text"] = "Play"
+
+        def unload(self):
+            self.halt()
+            self.path = self.info = None
+            self.screen.delete("all")
+            self.image = None
+            self.show_time(0, 0)
+
+        def toggle(self):
+            if self.playback is not None and not self.playback.paused:
+                self.set_paused(True)
+            elif self.path is None or self.selected() not in (None, self.path):
+                self.open_selected()
+            elif self.playback is not None:
+                self.set_paused(False)
+            else:
+                self.play_from(0)  # it had finished
+
+        def seek(self, position):
+            if self.path is not None:
+                position = max(0, min(position, self.info["duration"]))
+                self.play_from(position, self.playback is not None and self.playback.paused)
+
+        def skip(self, seconds):
+            if self.playback is not None:
+                self.seek(self.playback.position() + seconds)
+
+        def drag(self, event):
+            """Go where the bar is clicked; ttk would only creep towards it."""
+            if self.path is not None:
+                self.dragging = event.type != tk.EventType.ButtonRelease
+                value = min(max(event.x / max(self.seek_bar.winfo_width(), 1), 0), 1)
+                value *= self.info["duration"]
+                self.show_time(value, self.info["duration"])
+                if not self.dragging:
+                    self.seek(value)
+            return "break"
+
+        def set_volume(self, _value):
+            if self.playback is not None:
+                self.playback.volume = self.volume.get() ** 2  # closer to how we hear
+
+        def resized(self, _event):
+            if self.resize_timer:
+                self.screen.after_cancel(self.resize_timer)
+            self.resize_timer = self.screen.after(300, self.fit)
+
+        def fit(self):
+            self.resize_timer = None
+            if self.path is None:
+                return
+            if not self.info["fps"]:
+                self.show_note()
+            elif self.playback is not None and self.playback.size != self.picture_size():
+                self.seek(self.playback.position())
+
+        def show_time(self, position, duration):
+            self.seek_bar.set(position)
+            self.clock["text"] = f"{length_text(position)} / {length_text(duration)}"
+
+        def show_picture(self, data):
+            w, h = self.playback.size
+            if self.image is None or (self.image.width(), self.image.height()) != (w, h):
+                self.image = tk.PhotoImage(master=self.screen, width=w, height=h)
+            self.image.configure(data=b"P6 %d %d 255\n" % (w, h) + data)
+            self.screen.delete("all")
+            self.screen.create_image(self.screen.winfo_width() // 2,
+                                     self.screen.winfo_height() // 2, image=self.image)
+
+        def tick(self):
+            while not self.messages.empty():
+                open_id, path, info, problem = self.messages.get()
+                if open_id != self.open_id:
+                    continue
+                if problem:
+                    self.status["text"] = problem
+                else:
+                    self.loaded(path, info)
+            if self.playback is not None:
+                data = self.playback.picture()
+                if data:
+                    self.show_picture(data)
+                duration = self.info["duration"]
+                if self.playback.ended() and not self.dragging:
+                    self.halt()
+                    self.show_time(duration, duration)
+                elif not self.dragging:
+                    self.show_time(min(self.playback.position(), duration), duration)
+            self.timer = self.frame.after(100 if self.playback is None else 10, self.tick)
+
+        def close(self):
+            self.frame.after_cancel(self.timer)
+            self.halt()
+            if self.speaker is not None:
+                self.speaker.close()
 
     class App:
         def __init__(self, root):
@@ -177,16 +903,29 @@ def run_gui():
             self.messages = queue.Queue()
             self.process = None
             self.closing = False
-            self.ready = False
+            self.search_window = None
+            self.items = {}  # queue row -> its download, in order
+            self.current = None  # the row being downloaded
+            self.finished = []  # outcomes since the queue last stood empty
 
             root.title(APP_NAME)
-            root.minsize(520, 300)
-            frame = ttk.Frame(root, padding=16)
-            frame.pack(fill="both", expand=True)
+            root.minsize(640, 480)
+            self.tabs = ttk.Notebook(root)
+            self.tabs.pack(fill="both", expand=True)
+            frame = ttk.Frame(self.tabs, padding=16)
+            self.tabs.add(frame, text="Download")
+            self.player = Player(self.tabs)
+            self.tabs.add(self.player.frame, text="Player")
+            self.tabs.bind("<<NotebookTabChanged>>", lambda _e: self.refresh_player())
             frame.columnconfigure(0, weight=1)
             frame.rowconfigure(4, weight=1)
+            frame.rowconfigure(6, weight=1)
 
             ttk.Label(frame, text="Video URL").grid(row=0, column=0, sticky="w")
+            self.search_button = ttk.Button(frame, text="Search YouTube...",
+                                            command=self.open_search)
+            self.search_button.grid(row=0, column=1, columnspan=2, sticky="e")
+            self.search_button.state(["disabled"])  # until the tools are unpacked
             self.url = ttk.Entry(frame, width=60)
             self.url.grid(row=1, column=0, sticky="ew", pady=(4, 0))
             self.audio_only = tk.BooleanVar(value=False)
@@ -199,23 +938,57 @@ def run_gui():
             self.bar.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(14, 4))
             self.status = ttk.Label(frame, wraplength=560)
             self.status.grid(row=3, column=0, columnspan=3, sticky="w")
-            self.log = scrolledtext.ScrolledText(frame, height=9, width=70,
+
+            queue_frame = ttk.Frame(frame)
+            queue_frame.grid(row=4, column=0, columnspan=3, sticky="nsew", pady=(10, 0))
+            queue_frame.columnconfigure(0, weight=1)
+            queue_frame.rowconfigure(0, weight=1)
+            self.list = ttk.Treeview(queue_frame, height=6, columns=("type", "state"))
+            for column, text, width in (("#0", "Queue", 340), ("type", "Type", 70),
+                                        ("state", "Status", 150)):
+                self.list.heading(column, text=text, anchor="w")
+                self.list.column(column, width=width, anchor="w", stretch=column == "#0")
+            self.list.grid(row=0, column=0, sticky="nsew")
+            scroll = ttk.Scrollbar(queue_frame, command=self.list.yview)
+            scroll.grid(row=0, column=1, sticky="ns")
+            self.list["yscrollcommand"] = scroll.set
+
+            buttons = ttk.Frame(frame)
+            buttons.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(6, 0))
+            buttons.columnconfigure(0, weight=1)
+            self.count = ttk.Label(buttons)
+            self.count.grid(row=0, column=0, sticky="w")
+            self.remove_button = ttk.Button(buttons, text="Remove", command=self.remove)
+            self.remove_button.grid(row=0, column=1, padx=(8, 0))
+            self.clear_button = ttk.Button(buttons, text="Clear finished",
+                                           command=self.clear_finished)
+            self.clear_button.grid(row=0, column=2, padx=(8, 0))
+
+            self.log = scrolledtext.ScrolledText(frame, height=7, width=70,
                                                  state="disabled", wrap="word")
-            self.log.grid(row=4, column=0, columnspan=3, sticky="nsew", pady=(8, 0))
+            self.log.grid(row=6, column=0, columnspan=3, sticky="nsew", pady=(8, 0))
 
             self.url.bind("<Return>", lambda _e: self.submit())
             self.url.bind("<KP_Enter>", lambda _e: self.submit())
             self.url.focus_set()
             root.protocol("WM_DELETE_WINDOW", self.close)
 
-            self.busy(True)
+            for widget in (self.button, self.toggle):
+                widget.state(["disabled"])  # until the tools are unpacked
             self.status["text"] = "Getting ready (the first launch takes a little longer)..."
             threading.Thread(target=self.prepare, daemon=True).start()
             self.poll()
 
-        def busy(self, on):
-            for widget in (self.button, self.toggle):
-                widget.state(["disabled" if on else "!disabled"])
+        def refresh_player(self):
+            if self.tabs.index("current") == 1:
+                self.player.refresh()
+
+        def open_search(self):
+            if self.search_window is None:
+                self.search_window = SearchWindow(self)
+            else:
+                self.search_window.top.lift()
+                self.search_window.query.focus_set()
 
         # Worker threads only put messages on the queue; Tk is touched in poll().
         def prepare(self):
@@ -233,17 +1006,84 @@ def run_gui():
             if not url.lower().startswith(("http://", "https://")):
                 self.status["text"] = "Paste a full link starting with https://"
                 return
-            self.busy(True)
+            problem = self.enqueue(url)
+            if problem:
+                self.status["text"] = problem
+            else:
+                self.url.delete(0, "end")  # ready for the next link
+
+        def unfinished(self):
+            return [item for item in self.items.values()
+                    if item["state"] in ("waiting", "active")]
+
+        def enqueue(self, url, title=None):
+            """Add a download. Returns the reason if it can't be added."""
+            audio_only = self.audio_only.get()
+            pending = self.unfinished()
+            if any((i["url"], i["audio_only"]) == (url, audio_only) for i in pending):
+                return "That one is already in the queue."
+            if len(pending) >= QUEUE_LIMIT:
+                return f"The queue is full ({QUEUE_LIMIT} at most)."
+            row = self.list.insert("", "end", text=title or url,
+                                   values=("Audio" if audio_only else "Video", "Waiting"))
+            self.items[row] = {"url": url, "audio_only": audio_only, "state": "waiting"}
+            self.list.see(row)
+            if self.current is None:
+                self.finished = []
+                self.log["state"] = "normal"
+                self.log.delete("1.0", "end")
+                self.log["state"] = "disabled"
+                self.start_next()
+            return None
+
+        def start_next(self):
+            self.current = next((row for row, item in self.items.items()
+                                 if item["state"] == "waiting"), None)
+            if self.current is None:
+                return
+            item = self.items[self.current]
+            item["state"] = "active"
+            self.list.set(self.current, "state", "Starting...")
             self.bar["value"] = 0
-            self.log["state"] = "normal"
-            self.log.delete("1.0", "end")
-            self.log["state"] = "disabled"
             self.status["text"] = "Starting..."
             threading.Thread(target=self.download,
-                             args=(url, self.audio_only.get()), daemon=True).start()
+                             args=(item["url"], item["audio_only"]), daemon=True).start()
+
+        def finish(self, kind, text):
+            """The current download ended: note how, then start the next one."""
+            self.items[self.current]["state"] = kind
+            self.list.set(self.current, "state", {
+                "done": "Done", "exists": "Name already exists"}.get(kind, "Failed"))
+            self.finished.append(kind)
+            self.refresh_player()
+            self.start_next()
+            if self.current is None:
+                self.bar["value"] = 0 if kind == "failed" else 100
+                total, failed = len(self.finished), self.finished.count("failed")
+                skipped = self.finished.count("exists")
+                if total > 1:
+                    text = f"Queue finished: {total - failed - skipped} saved"
+                    if skipped:
+                        text += f", {skipped} not saved (name already exists)"
+                    if failed:
+                        text += f", {failed} failed (details below)"
+                    text += "."
+                self.status["text"] = text
+
+        def remove(self):
+            for row in self.list.selection():
+                if row != self.current:
+                    self.list.delete(row)
+                    del self.items[row]
+
+        def clear_finished(self):
+            for row, item in list(self.items.items()):
+                if item["state"] not in ("waiting", "active"):
+                    self.list.delete(row)
+                    del self.items[row]
 
         def download(self, url, audio_only):
-            saved, last_error = None, None
+            saved, last_error, existing = None, None, set()
             try:
                 outdir = downloads_dir()
                 outdir.mkdir(parents=True, exist_ok=True)
@@ -256,12 +1096,20 @@ def run_gui():
                         self.messages.put(("progress", line[9:].strip()))
                     elif line.startswith("@SAVED"):
                         saved = line[6:].strip()
+                    elif line.startswith("@TITLE"):
+                        self.messages.put(("title", line[6:].strip()))
                     elif line:
+                        if line.endswith(" has already been downloaded"):
+                            existing.add(line[len("[download] "):
+                                              -len(" has already been downloaded")])
                         if line.startswith("ERROR:"):
                             last_error = line
                         self.messages.put(("log", line))
                 code = self.process.wait()
-                if code == 0:
+                if code == 0 and saved in existing:
+                    self.messages.put(("exists", "Nothing new was saved, because this file "
+                                                 f"already exists: {saved}"))
+                elif code == 0:
                     text = f"Done. Saved to {saved}" if saved else "Done."
                     self.messages.put(("done", text))
                 else:
@@ -276,6 +1124,7 @@ def run_gui():
                     try:
                         self.bar["value"] = float(value.rstrip("%"))
                         self.status["text"] = f"Downloading... {value}"
+                        self.list.set(self.current, "state", f"Downloading {value}")
                     except ValueError:
                         self.status["text"] = "Downloading..."
                 elif kind == "log":
@@ -285,17 +1134,26 @@ def run_gui():
                     self.log["state"] = "disabled"
                 elif kind == "ready":
                     self.status["text"] = f"Ready. Files are saved to {downloads_dir()}"
-                    self.busy(False)
+                    for widget in (self.button, self.toggle, self.search_button):
+                        widget.state(["!disabled"])
+                elif kind == "title":
+                    self.list.item(self.current, text=value)
                 elif kind == "broken":
                     self.status["text"] = value
                 else:
-                    self.status["text"] = value
-                    self.bar["value"] = 100 if kind == "done" else 0
-                    self.busy(False)
+                    self.finish(kind, value)
+            self.count["text"] = f"{len(self.unfinished())} of {QUEUE_LIMIT} in the queue"
+            removable = any(row != self.current for row in self.list.selection())
+            self.remove_button.state(["!disabled" if removable else "disabled"])
+            clearable = len(self.items) > len(self.unfinished())
+            self.clear_button.state(["!disabled" if clearable else "disabled"])
             self.root.after(100, self.poll)
 
         def close(self):
             self.closing = True
+            if self.search_window is not None:
+                self.search_window.close()
+            self.player.close()
             stop(self.process)
             self.root.destroy()
 
@@ -310,6 +1168,8 @@ def self_test(report):
     try:
         import tkinter
         lines.append(f"Tk {tkinter.TkVersion}")
+        import miniaudio  # sound for the Player tab
+        lines.append(f"miniaudio {miniaudio.__version__}")
         install_tools()
         for name, flag in (("yt-dlp", "--version"), ("ffmpeg", "-version"),
                            ("ffprobe", "-version"), ("deno", "--version")):

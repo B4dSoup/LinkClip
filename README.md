@@ -4,6 +4,19 @@ Paste a video link, press Enter, and an MP4 (720p where available) is saved to
 your Downloads folder. Tick **Audio only** to save just the sound as an M4A
 file. Nothing else needs to be installed.
 
+Don't have a link? Click **Search YouTube...**, type what you're looking for,
+then double-click a result to download it, or select several (Ctrl-click, or
+Cmd-click on a Mac) and click **Add to queue**. Live streams are left out of the
+results.
+
+Up to 10 videos can be in the queue. They download one at a time, in order.
+**Audio only** applies to whatever you add while it is ticked. Closing the app
+stops the current download and forgets the rest of the queue.
+
+The **Player** tab plays the videos and sound files in your Downloads folder.
+Double-click one to start it. Click the picture or press Space to pause, and
+click the picture once to use the left and right arrow keys to skip 5 seconds.
+
 Only download videos you have the right to download.
 
 ## Opening it the first time
@@ -36,6 +49,7 @@ under Releases.
 
 On your own computer, with Python 3.10 or newer that includes Tk:
 
+    python3 -m pip install miniaudio
     python3 fetch_tools.py
     python3 app.py
 
