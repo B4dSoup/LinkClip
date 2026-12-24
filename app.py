@@ -450,8 +450,9 @@ def run_gui():
     import tkinter as tk
     from tkinter import scrolledtext, ttk
 
-    class SearchWindow:
-        def __init__(self, app):
+    class Search:
+        """The Search tab."""
+        def __init__(self, app, parent):
             self.app = app
             self.messages = queue.Queue()
             self.process = None
@@ -459,52 +460,53 @@ def run_gui():
             self.videos = {}
             self.images = {}  # Tk forgets pictures that nothing refers to
 
-            self.top = top = tk.Toplevel(app.root)
-            top.title("Search YouTube")
-            top.geometry("860x560")
-            top.minsize(600, 320)
-            frame = ttk.Frame(top, padding=16)
-            frame.pack(fill="both", expand=True)
+            self.frame = frame = ttk.Frame(parent, padding=16)
             frame.columnconfigure(0, weight=1)
-            frame.rowconfigure(1, weight=1)
+            frame.rowconfigure(2, weight=1)
 
+            ttk.Label(frame, text="Search YouTube").grid(row=0, column=0, sticky="w")
             self.query = ttk.Entry(frame)
-            self.query.grid(row=0, column=0, sticky="ew")
-            ttk.Button(frame, text="Search", command=self.search).grid(
-                row=0, column=1, columnspan=2, sticky="e", padx=(8, 0))
+            self.query.grid(row=1, column=0, sticky="ew", pady=(4, 0))
+            self.search_button = ttk.Button(frame, text="Search", command=self.search)
+            self.search_button.grid(row=1, column=1, columnspan=2, sticky="e",
+                                    padx=(8, 0), pady=(4, 0))
+            self.search_button.state(["disabled"])  # until the tools are unpacked
 
-            ttk.Style(top).configure("Search.Treeview", rowheight=69)
-            self.list = ttk.Treeview(frame, style="Search.Treeview", selectmode="extended",
+            ttk.Style(frame).configure("Search.Treeview", rowheight=69)
+            self.list = ttk.Treeview(frame, style="Search.Treeview", height=5,
+                                     selectmode="extended",
                                      columns=("channel", "length", "views"))
             for column, text, width, anchor in (
-                    ("#0", "Video", 460, "w"), ("channel", "Channel", 150, "w"),
+                    ("#0", "Video", 400, "w"), ("channel", "Channel", 150, "w"),
                     ("length", "Length", 70, "e"), ("views", "Views", 110, "e")):
                 self.list.heading(column, text=text, anchor=anchor)
                 self.list.column(column, width=width, anchor=anchor,
                                  stretch=column in ("#0", "channel"))
-            self.list.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(10, 8))
+            self.list.grid(row=2, column=0, columnspan=2, sticky="nsew", pady=(10, 8))
             scroll = ttk.Scrollbar(frame, command=self.list.yview)
-            scroll.grid(row=1, column=2, sticky="ns", pady=(10, 8))
+            scroll.grid(row=2, column=2, sticky="ns", pady=(10, 8))
             self.list["yscrollcommand"] = scroll.set
 
             bottom = ttk.Frame(frame)
-            bottom.grid(row=2, column=0, columnspan=3, sticky="ew")
+            bottom.grid(row=3, column=0, columnspan=3, sticky="ew")
             bottom.columnconfigure(0, weight=1)
             self.status = ttk.Label(bottom, text="Type what you're looking for.")
             self.status.grid(row=0, column=0, sticky="w")
             self.watch_button = ttk.Button(bottom, text="Watch in browser",
                                            command=self.watch)
-            self.watch_button.grid(row=0, column=1, padx=(8, 0))
+            self.watch_button.grid(row=0, column=2, padx=(8, 0))
+            # The same setting as on the Download tab: ticking one ticks both.
+            self.toggle = ttk.Checkbutton(bottom, text="Audio only",
+                                          variable=app.audio_only)
+            self.toggle.grid(row=0, column=1, padx=(8, 0))
             self.download_button = ttk.Button(bottom, text="Add to queue",
                                               command=self.download)
-            self.download_button.grid(row=0, column=2, padx=(8, 0))
+            self.download_button.grid(row=0, column=3, padx=(8, 0))
 
             self.query.bind("<Return>", lambda _e: self.search())
             self.query.bind("<KP_Enter>", lambda _e: self.search())
             self.list.bind("<Return>", lambda _e: self.download())
             self.list.bind("<Double-1>", self.double_click)
-            self.query.focus_set()
-            top.protocol("WM_DELETE_WINDOW", self.close)
             self.poll()
 
         def selected(self):
@@ -512,7 +514,7 @@ def run_gui():
 
         def search(self):
             query = self.query.get().strip()
-            if not query:
+            if not query or self.search_button.instate(["disabled"]):
                 return
             stop(self.process)
             self.process = None
@@ -582,7 +584,7 @@ def run_gui():
                 elif kind == "image":
                     video_id, data = value
                     try:
-                        self.images[video_id] = tk.PhotoImage(master=self.top, data=data)
+                        self.images[video_id] = tk.PhotoImage(master=self.frame, data=data)
                         self.list.item(video_id, image=self.images[video_id])
                     except tk.TclError:
                         pass
@@ -591,7 +593,7 @@ def run_gui():
             chosen = len(self.selected())
             self.watch_button.state(["!disabled" if chosen == 1 else "disabled"])
             self.download_button.state(["!disabled" if chosen else "disabled"])
-            self.timer = self.top.after(100, self.poll)
+            self.timer = self.frame.after(100, self.poll)
 
         def double_click(self, event):
             if self.list.identify_row(event.y):  # not the headings
@@ -624,9 +626,7 @@ def run_gui():
         def close(self):
             self.search_id += 1
             stop(self.process)
-            self.top.after_cancel(self.timer)
-            self.top.destroy()
-            self.app.search_window = None
+            self.frame.after_cancel(self.timer)
 
     class Player:
         """The Player tab."""
@@ -903,7 +903,6 @@ def run_gui():
             self.messages = queue.Queue()
             self.process = None
             self.closing = False
-            self.search_window = None
             self.items = {}  # queue row -> its download, in order
             self.current = None  # the row being downloaded
             self.finished = []  # outcomes since the queue last stood empty
@@ -914,21 +913,19 @@ def run_gui():
             self.tabs.pack(fill="both", expand=True)
             frame = ttk.Frame(self.tabs, padding=16)
             self.tabs.add(frame, text="Download")
+            self.audio_only = tk.BooleanVar(value=False)
+            self.search = Search(self, self.tabs)
+            self.tabs.add(self.search.frame, text="Search")
             self.player = Player(self.tabs)
             self.tabs.add(self.player.frame, text="Player")
-            self.tabs.bind("<<NotebookTabChanged>>", lambda _e: self.refresh_player())
+            self.tabs.bind("<<NotebookTabChanged>>", lambda _e: self.tab_changed())
             frame.columnconfigure(0, weight=1)
             frame.rowconfigure(4, weight=1)
             frame.rowconfigure(6, weight=1)
 
             ttk.Label(frame, text="Video URL").grid(row=0, column=0, sticky="w")
-            self.search_button = ttk.Button(frame, text="Search YouTube...",
-                                            command=self.open_search)
-            self.search_button.grid(row=0, column=1, columnspan=2, sticky="e")
-            self.search_button.state(["disabled"])  # until the tools are unpacked
             self.url = ttk.Entry(frame, width=60)
             self.url.grid(row=1, column=0, sticky="ew", pady=(4, 0))
-            self.audio_only = tk.BooleanVar(value=False)
             self.toggle = ttk.Checkbutton(frame, text="Audio only",
                                           variable=self.audio_only)
             self.toggle.grid(row=1, column=1, padx=(10, 2), pady=(4, 0))
@@ -980,15 +977,13 @@ def run_gui():
             self.poll()
 
         def refresh_player(self):
-            if self.tabs.index("current") == 1:
+            if self.tabs.select() == str(self.player.frame):
                 self.player.refresh()
 
-        def open_search(self):
-            if self.search_window is None:
-                self.search_window = SearchWindow(self)
-            else:
-                self.search_window.top.lift()
-                self.search_window.query.focus_set()
+        def tab_changed(self):
+            self.refresh_player()
+            if self.tabs.select() == str(self.search.frame):
+                self.search.query.focus_set()
 
         # Worker threads only put messages on the queue; Tk is touched in poll().
         def prepare(self):
@@ -1134,7 +1129,7 @@ def run_gui():
                     self.log["state"] = "disabled"
                 elif kind == "ready":
                     self.status["text"] = f"Ready. Files are saved to {downloads_dir()}"
-                    for widget in (self.button, self.toggle, self.search_button):
+                    for widget in (self.button, self.toggle, self.search.search_button):
                         widget.state(["!disabled"])
                 elif kind == "title":
                     self.list.item(self.current, text=value)
@@ -1151,8 +1146,7 @@ def run_gui():
 
         def close(self):
             self.closing = True
-            if self.search_window is not None:
-                self.search_window.close()
+            self.search.close()
             self.player.close()
             stop(self.process)
             self.root.destroy()
