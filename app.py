@@ -1,4 +1,4 @@
-"""LinkClip: paste a link, press Enter, get an MP4 in Downloads.
+"""LinkClip: paste a link, press Enter, get an MP4 in Downloads/LinkClip.
 
 The yt-dlp, ffmpeg, ffprobe and deno programs travel inside the app as
 tools.zip. On first launch they are unpacked into the user's app-data folder,
@@ -11,6 +11,7 @@ import random
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,7 @@ import threading
 import time
 import webbrowser
 import zipfile
+import zlib
 from array import array
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -48,6 +50,19 @@ YOUTUBE_PAUSE = (5, 10)  # seconds to wait between YouTube downloads, at random
 BROWSERS = {"Firefox": "firefox", "Chrome": "chrome", "Edge": "edge", "Brave": "brave"}
 if MAC:
     BROWSERS["Safari"] = "safari"
+
+# The look. Change these to recolor the whole app.
+BASE = "#2b2a3d"      # window background
+PANEL = "#353449"     # lists and text boxes
+RAISED = "#474560"    # buttons
+HOVER = "#5a5778"
+DEEP = "#1f1e2d"      # behind the video
+TEXT = "#f3f1f9"
+MUTED = "#b0acc8"
+PINK = "#f2648f"      # the gradient runs from pink...
+CORAL = "#f67e5b"     # ...to coral
+CYAN = "#58d6e7"
+WAVE_POINTS = 300     # how finely the player's sound wave is measured
 
 # Shown in a small window each time the app opens.
 SIGNIN_NOTICE = (
@@ -89,6 +104,11 @@ def downloads_dir():
         except OSError:
             pass
     return Path.home() / "Downloads"
+
+
+def save_dir():
+    """LinkClip's own folder. It is made when the first download starts."""
+    return downloads_dir() / APP_NAME
 
 
 def data_dir():
@@ -317,10 +337,10 @@ def open_in_browser(url):
 # ---------- playing files ----------
 
 def media_files():
-    """Finished media in Downloads, newest first."""
+    """Finished media in LinkClip's folder, newest first."""
     found = []
     try:
-        for path in downloads_dir().iterdir():
+        for path in save_dir().iterdir():
             if (path.suffix.lower() in MEDIA_TYPES and not path.name.startswith(".")
                     and not UNFINISHED.search(path.name)):
                 try:
@@ -369,6 +389,33 @@ def probe(path):
     if info["fps"] is None and not info["sound"]:
         raise RuntimeError("there is nothing to play in this file")
     return info
+
+
+def sound_shape(path, duration, wanted):
+    """How loud the file is at each of WAVE_POINTS moments, from 0 to 1.
+
+    wanted() turns False when the answer is no longer needed.
+    """
+    rate = 8000
+    size = max(int(duration * rate / WAVE_POINTS), 1) * 2
+    process = start([tool("ffmpeg"), "-v", "error", "-i", path, "-map", "0:a:0",
+                     "-ac", "1", "-ar", str(rate), "-f", "s16le", "pipe:1"], raw=True)
+    peaks = []
+    try:
+        while len(peaks) < WAVE_POINTS and wanted():
+            data = process.stdout.read(size)
+            if len(data) < 2:
+                break
+            samples = array("h", data[:len(data) // 2 * 2])
+            peaks.append(max(max(samples), -min(samples)))
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.stdout.close()
+        process.wait()
+    peaks += [0] * (WAVE_POINTS - len(peaks))  # the sound may end early
+    top = max(peaks)
+    return [peak / top for peak in peaks] if top else None
 
 
 class Playback:
@@ -520,12 +567,262 @@ class Speaker:
         self.device.close()
 
 
+# ---------- drawing ----------
+
+def blend(first, second, part):
+    """A color between two others: part 0 is the first, 1 is the second."""
+    pairs = zip(bytes.fromhex(first[1:]), bytes.fromhex(second[1:]))
+    return "#" + "".join(f"{round(a + (b - a) * part):02x}" for a, b in pairs)
+
+
+def rounded_png(size, radius, fill, outline=None, tick=None):
+    """A square with smooth round corners, for ttk to stretch over a control."""
+    def distance(x, y, x1, y1, x2, y2):  # from a point to a line
+        t = ((x - x1) * (x2 - x1) + (y - y1) * (y2 - y1)) / (
+            (x2 - x1) ** 2 + (y2 - y1) ** 2)
+        t = min(max(t, 0), 1)
+        return ((x - x1 - t * (x2 - x1)) ** 2 + (y - y1 - t * (y2 - y1)) ** 2) ** 0.5
+
+    middle, rows = size / 2, bytearray()
+    for row in range(size):
+        rows.append(0)
+        for column in range(size):
+            x, y = column + 0.5, row + 0.5
+            dx = max(abs(x - middle) - (middle - radius), 0)
+            dy = max(abs(y - middle) - (middle - radius), 0)
+            edge = radius - (dx * dx + dy * dy) ** 0.5  # how far inside we are
+            color = fill
+            if outline:
+                near = min(x, y, size - x, size - y, edge if dx and dy else size)
+                color = blend(outline, fill, min(max(near - 1, 0), 1))
+            if tick:
+                s = size / 18
+                far = min(distance(x, y, 4.5 * s, 9.5 * s, 7.8 * s, 12.8 * s),
+                          distance(x, y, 7.8 * s, 12.8 * s, 13.5 * s, 5.8 * s))
+                color = blend(tick, color, min(max(far - 0.7 * s, 0), 1))
+            rows += bytes.fromhex(color[1:])
+            rows.append(round(255 * min(max(edge + 0.5, 0), 1)))
+
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data)))
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(bytes(rows))) + chunk(b"IEND", b""))
+
+
 # ---------- windows ----------
 
 def run_gui():
     import tkinter as tk
     from tkinter import font as tkfont
-    from tkinter import scrolledtext, ttk
+    from tkinter import ttk
+
+    def apply_theme(root):
+        """Restyle every ttk control. Must run before any are made."""
+        root.configure(background=BASE)
+        for name in ("TkDefaultFont", "TkTextFont", "TkHeadingFont"):
+            font = tkfont.nametofont(name)
+            if 0 < font.cget("size") < 10:
+                font.configure(size=10)
+        base = tkfont.nametofont("TkDefaultFont")
+        root.bold = base.copy()
+        root.bold.configure(weight="bold")
+        root.big = root.bold.copy()
+        root.big.configure(size=round(base.cget("size") * 1.6))
+
+        style = ttk.Style(root)
+        style.theme_use("clam")  # the one theme that can be recolored everywhere
+        root.pictures = []  # Tk forgets pictures that nothing refers to
+
+        def picture(*args, size=20, radius=7, **options):
+            image = tk.PhotoImage(master=root,
+                                  data=rounded_png(size, radius, *args, **options))
+            root.pictures.append(image)
+            return image
+
+        faint = blend(BASE, RAISED, 0.45)
+        for name, normal, hover in (("Plain", RAISED, HOVER),
+                                    ("Accent", PINK, blend(PINK, "#ffffff", 0.2))):
+            style.element_create(
+                f"{name}.shape", "image", picture(normal),
+                ("disabled", picture(faint)),
+                ("pressed", picture(blend(normal, DEEP, 0.25))),
+                ("active", picture(hover)),
+                ("focus", picture(normal, outline=CYAN)), border=7, sticky="nsew")
+        style.element_create(
+            "Field.shape", "image", picture(PANEL, outline=HOVER),
+            ("disabled", picture(faint)),
+            ("focus", picture(PANEL, outline=CYAN)), border=7, sticky="nsew")
+        box = {"size": 18, "radius": 5}
+        style.element_create(
+            "Tick.shape", "image", picture(PANEL, outline=MUTED, **box),
+            ("disabled", "selected", picture(HOVER, tick=MUTED, **box)),
+            ("disabled", picture(faint, **box)),
+            ("selected", picture(PINK, tick=DEEP, **box)),
+            ("active", picture(PANEL, outline=CYAN, **box)), width=26, sticky="w")
+
+        style.configure(".", background=BASE, foreground=TEXT, fieldbackground=PANEL,
+                        bordercolor=BASE, lightcolor=BASE, darkcolor=BASE,
+                        troughcolor=PANEL, insertcolor=TEXT, selectborderwidth=0,
+                        selectbackground=HOVER, selectforeground=TEXT)
+        style.map(".", foreground=[("disabled", HOVER)])
+        style.configure("Muted.TLabel", foreground=MUTED)
+        style.configure("Heading.TLabel", foreground=CYAN, font=root.bold)
+        style.configure("Big.TLabel", font=root.big)
+
+        def button(name, shape):
+            style.layout(name, [(shape, {"sticky": "nswe", "children": [
+                ("Button.padding", {"sticky": "nswe", "children": [
+                    ("Button.label", {"sticky": "nswe"})]})]})])
+            style.configure(name, padding=(14, 7), anchor="center")
+        button("TButton", "Plain.shape")
+        button("Accent.TButton", "Accent.shape")
+        style.configure("Accent.TButton", foreground=DEEP, font=root.bold)
+        for name in ("TButton", "Accent.TButton"):
+            style.map(name, background=[("", BASE)],
+                      foreground=[("disabled", blend(BASE, MUTED, 0.5))])
+        style.layout("Nav.TButton", [("Button.padding", {"sticky": "nswe", "children": [
+            ("Button.label", {"sticky": "nswe"})]})])
+        style.configure("Nav.TButton", padding=(14, 6), foreground=MUTED, font=root.bold)
+        style.map("Nav.TButton", background=[("", BASE)],
+                  foreground=[("selected", TEXT), ("active", TEXT), ("focus", CYAN)])
+
+        style.layout("TCheckbutton", [("Checkbutton.padding", {
+            "sticky": "nswe", "children": [
+                ("Tick.shape", {"side": "left", "sticky": ""}),
+                ("Checkbutton.label", {"side": "left", "sticky": "nswe"})]})])
+        style.configure("TCheckbutton", padding=(4, 4))
+        style.map("TCheckbutton", background=[("", BASE)],
+                  foreground=[("disabled", blend(BASE, MUTED, 0.5)), ("focus", CYAN)])
+
+        style.layout("TEntry", [("Field.shape", {"sticky": "nswe", "children": [
+            ("Entry.padding", {"sticky": "nswe", "children": [
+                ("Entry.textarea", {"sticky": "nswe"})]})]})])
+        style.configure("TEntry", padding=(10, 7))
+        style.layout("TCombobox", [("Field.shape", {"sticky": "nswe", "children": [
+            ("Combobox.downarrow", {"side": "right", "sticky": "ns"}),
+            ("Combobox.padding", {"expand": 1, "sticky": "nswe", "children": [
+                ("Combobox.textarea", {"sticky": "nswe"})]})]})])
+        style.configure("TCombobox", padding=(10, 7), arrowcolor=TEXT, arrowsize=14,
+                        background=PANEL, bordercolor=PANEL, lightcolor=PANEL,
+                        darkcolor=PANEL)
+        style.map("TCombobox", background=[("", PANEL)], foreground=[("", TEXT)],
+                  selectbackground=[("", PANEL)], selectforeground=[("", TEXT)])
+        for option, value in (("background", PANEL), ("foreground", TEXT),
+                              ("selectBackground", PINK), ("selectForeground", DEEP)):
+            root.option_add(f"*TCombobox*Listbox.{option}", value)
+
+        style.layout("Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
+        style.layout("Treeview.Item", [("Treeitem.padding", {"sticky": "nswe", "children": [
+            ("Treeitem.image", {"side": "left", "sticky": ""}),
+            ("Treeitem.text", {"sticky": "nswe"})]})])
+        style.configure("Treeview", background=PANEL, fieldbackground=PANEL,
+                        rowheight=base.metrics("linespace") + 14)
+        style.configure("Treeview.Item", padding=(8, 0))
+        style.map("Treeview", background=[("selected", HOVER)],
+                  foreground=[("selected", TEXT)])
+        style.configure("Treeview.Heading", background=BASE, foreground=MUTED,
+                        relief="flat", padding=(8, 5))
+        style.map("Treeview.Heading", background=[("", BASE)])
+        style.layout("Vertical.TScrollbar", [("Vertical.Scrollbar.trough", {
+            "sticky": "ns", "children": [
+                ("Vertical.Scrollbar.thumb", {"expand": 1, "sticky": "nswe"})]})])
+        style.configure("Vertical.TScrollbar", gripcount=0, arrowsize=11, background=HOVER,
+                        troughcolor=PANEL, bordercolor=PANEL, lightcolor=HOVER,
+                        darkcolor=HOVER)
+        style.map("Vertical.TScrollbar", background=[("disabled", PANEL), ("active", MUTED)],
+                  lightcolor=[("disabled", PANEL)], darkcolor=[("disabled", PANEL)])
+        style.configure("Horizontal.TScale", background=CYAN, troughcolor=RAISED,
+                        lightcolor=CYAN, darkcolor=CYAN, bordercolor=BASE, gripcount=0,
+                        sliderlength=14)
+        style.map("Horizontal.TScale", background=[("active", TEXT)])
+        # The header has its own buttons, so the notebook shows no tabs.
+        style.layout("Bare.TNotebook.Tab", [])
+        style.configure("Bare.TNotebook", borderwidth=0, tabmargins=0, padding=0)
+
+    def darken_title_bar(window):
+        """Windows 10 and 11 can match the title bar to a dark app."""
+        if WINDOWS:
+            try:
+                import ctypes
+                from ctypes import wintypes
+                window.update_idletasks()
+                handle = ctypes.windll.user32.GetParent(wintypes.HWND(window.winfo_id()))
+                on = ctypes.c_int(1)
+                ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                    wintypes.HWND(handle), 20, ctypes.byref(on), ctypes.sizeof(on))
+            except Exception:
+                pass  # only a nicety
+
+    class GradientBar(tk.Canvas):
+        """A bar filled from the left with the pink to coral gradient."""
+        def __init__(self, parent, height, trough=PANEL, percent=0):
+            super().__init__(parent, height=height, width=1, background=trough,
+                             highlightthickness=0, borderwidth=0)
+            self.trough, self.percent, self.cover = trough, percent, None
+            self.bind("<Configure>", lambda _e: self.draw())
+
+        def draw(self):
+            self.delete("all")
+            width, height = self.winfo_width(), self.winfo_height()
+            for x in range(0, width, 3):
+                self.create_rectangle(x, 0, x + 3, height, width=0,
+                                      fill=blend(PINK, CORAL, x / width))
+            self.cover = self.create_rectangle(0, 0, 0, 0, width=0, fill=self.trough)
+            self.set(self.percent)
+
+        def set(self, percent):
+            self.percent = percent
+            if self.cover is not None:  # hide the part that isn't filled
+                width = self.winfo_width()
+                self.coords(self.cover, width * percent / 100, 0, width + 3,
+                            self.winfo_height())
+
+    class Waveform(tk.Canvas):
+        """The player's seek bar, drawn as the sound of the file."""
+        STEP = 5  # pixels from one line to the next
+
+        def __init__(self, parent):
+            super().__init__(parent, height=56, width=1, background=BASE,
+                             highlightthickness=0, borderwidth=0, cursor="hand2")
+            self.duration, self.position, self.peaks = 1, 0, None
+            self.lines, self.lit, self.head = [], 0, None
+            self.bind("<Configure>", lambda _e: self.draw())
+
+        def show(self, duration, peaks):
+            self.duration, self.peaks = max(duration, 0.1), peaks
+            self.draw()
+
+        def draw(self):
+            self.delete("all")
+            width, middle = self.winfo_width(), self.winfo_height() / 2
+            count = max(width // self.STEP, 1)
+            self.lines, self.lit = [], 0
+            for i in range(count):
+                tall = 1.5
+                if self.peaks:
+                    first = i * len(self.peaks) // count
+                    last = max((i + 1) * len(self.peaks) // count, first + 1)
+                    tall += max(self.peaks[first:last]) * (middle - 3)
+                x = i * self.STEP
+                self.lines.append(self.create_rectangle(
+                    x, middle - tall, x + 3, middle + tall, width=0, fill=HOVER))
+            self.head = self.create_line(0, 0, 0, 0, fill=CYAN, width=2)
+            self.set(self.position)
+
+        def set(self, position):
+            self.position = position
+            if self.head is None:
+                return
+            width, part = self.winfo_width(), min(max(position / self.duration, 0), 1)
+            lit = round(part * len(self.lines))
+            for i in range(min(lit, self.lit), max(lit, self.lit)):
+                self.itemconfigure(self.lines[i], fill=(
+                    blend(PINK, CORAL, i / len(self.lines)) if i < lit else HOVER))
+            self.lit = lit
+            x = min(max(part * width, 1), width - 1)
+            self.coords(self.head, x, 0, x, self.winfo_height())
 
     class Search:
         """The Search tab."""
@@ -541,15 +838,17 @@ def run_gui():
             frame.columnconfigure(0, weight=1)
             frame.rowconfigure(2, weight=1)
 
-            ttk.Label(frame, text="Search YouTube").grid(row=0, column=0, sticky="w")
+            ttk.Label(frame, text="Search YouTube", style="Muted.TLabel").grid(
+                row=0, column=0, sticky="w")
             self.query = ttk.Entry(frame)
             self.query.grid(row=1, column=0, sticky="ew", pady=(4, 0))
-            self.search_button = ttk.Button(frame, text="Search", command=self.search)
+            self.search_button = ttk.Button(frame, text="Search", command=self.search,
+                                            style="Accent.TButton")
             self.search_button.grid(row=1, column=1, columnspan=2, sticky="e",
                                     padx=(8, 0), pady=(4, 0))
             self.search_button.state(["disabled"])  # until the tools are unpacked
 
-            ttk.Style(frame).configure("Search.Treeview", rowheight=69)
+            ttk.Style(frame).configure("Search.Treeview", rowheight=75)
             self.list = ttk.Treeview(frame, style="Search.Treeview", height=5,
                                      selectmode="extended",
                                      columns=("channel", "length", "views"))
@@ -577,7 +876,8 @@ def run_gui():
                                           variable=app.audio_only)
             self.toggle.grid(row=0, column=1, padx=(8, 0))
             self.download_button = ttk.Button(bottom, text="Add to queue",
-                                              command=self.download)
+                                              command=self.download,
+                                              style="Accent.TButton")
             self.download_button.grid(row=0, column=3, padx=(8, 0))
 
             self.query.bind("<Return>", lambda _e: self.search())
@@ -654,7 +954,7 @@ def run_gui():
                     self.videos[value["id"]] = value
                     views = value.get("view_count")
                     self.list.insert("", "end", iid=value["id"],
-                                     text=" " + (value.get("title") or "(no title)"),
+                                     text="  " + (value.get("title") or "(no title)"),
                                      values=(value.get("channel") or "",
                                              length_text(value.get("duration")),
                                              "" if views is None else f"{views:,}"))
@@ -715,7 +1015,8 @@ def run_gui():
             self.speaker = None
             self.speaker_problem = None
             self.dragging = False
-            self.image = self.resize_timer = None
+            self.image = self.resize_timer = self.peaks = None
+            self.shapes = queue.Queue()  # sound waves measured by load()
 
             self.frame = frame = ttk.Frame(parent, padding=16)
             frame.columnconfigure(0, weight=1)
@@ -727,7 +1028,7 @@ def run_gui():
             side.columnconfigure(0, weight=1)
             side.rowconfigure(0, weight=1)
             self.list = ttk.Treeview(side, selectmode="browse", height=8)
-            self.list.heading("#0", text="In your Downloads folder", anchor="w")
+            self.list.heading("#0", text="In your LinkClip folder", anchor="w")
             self.list.column("#0", width=230)
             self.list.grid(row=0, column=0, sticky="nsew")
             scroll = ttk.Scrollbar(side, command=self.list.yview)
@@ -735,7 +1036,7 @@ def run_gui():
             self.list["yscrollcommand"] = scroll.set
             panes.add(side, weight=1)
 
-            self.screen = tk.Canvas(panes, width=440, height=250, background="black",
+            self.screen = tk.Canvas(panes, width=460, height=270, background=DEEP,
                                     highlightthickness=0)
             panes.add(self.screen, weight=3)
 
@@ -743,17 +1044,19 @@ def run_gui():
             controls.grid(row=1, column=0, sticky="ew", pady=(10, 0))
             controls.columnconfigure(1, weight=1)
             self.play_button = ttk.Button(controls, text="Play", width=7,
-                                          command=self.toggle)
+                                          command=self.toggle, style="Accent.TButton")
             self.play_button.grid(row=0, column=0, padx=(0, 10))
-            self.seek_bar = ttk.Scale(controls, from_=0, to=1)
+            self.seek_bar = Waveform(controls)
             self.seek_bar.grid(row=0, column=1, sticky="ew")
             self.clock = ttk.Label(controls, text="0:00 / 0:00", width=17, anchor="center")
             self.clock.grid(row=0, column=2, padx=6)
-            ttk.Label(controls, text="Volume").grid(row=0, column=3, padx=(4, 6))
+            ttk.Label(controls, text="Volume", style="Muted.TLabel").grid(
+                row=0, column=3, padx=(4, 6))
             self.volume = ttk.Scale(controls, from_=0, to=1, value=1, length=80,
                                     command=self.set_volume)
             self.volume.grid(row=0, column=4)
-            self.status = ttk.Label(frame, text="Double-click a file to play it.")
+            self.status = ttk.Label(frame, text="Double-click a file to play it.",
+                                    style="Muted.TLabel")
             self.status.grid(row=2, column=0, sticky="w", pady=(8, 0))
 
             self.list.bind("<Double-1>", self.double_click)
@@ -808,9 +1111,17 @@ def run_gui():
 
         def load(self, open_id, path):
             try:
-                self.messages.put((open_id, path, probe(path), None))
+                info = probe(path)
+                self.messages.put((open_id, path, info, None))
             except Exception as error:
                 self.messages.put((open_id, path, None, f"Can't play {path.name}: {error}"))
+                return
+            if info["sound"] and info["duration"]:
+                try:
+                    self.shapes.put((open_id, sound_shape(
+                        path, info["duration"], lambda: open_id == self.open_id)))
+                except Exception:
+                    pass  # the seek bar just stays a plain line
 
         def loaded(self, path, info):
             if info["sound"] and self.speaker is None:
@@ -826,7 +1137,7 @@ def run_gui():
                 self.status["text"] = f"Can't play {path.name} ({self.speaker_problem})"
                 return
             self.path, self.info = path, info
-            self.seek_bar["to"] = max(info["duration"], 0.1)
+            self.seek_bar.show(info["duration"], None)  # the wave follows later
             self.status["text"] = path.name + (
                 f" ({self.speaker_problem})" if silent else "")
             if not info["fps"]:
@@ -834,12 +1145,23 @@ def run_gui():
             self.play_from(0)
 
         def show_note(self):
-            """There is no picture to show for a sound file."""
+            """A sound file has no picture, so show its name and its wave."""
             self.screen.delete("all")
+            width, height = self.screen.winfo_width(), self.screen.winfo_height()
+            if self.path is None:
+                self.screen.create_text(width // 2, height // 2, fill=MUTED,
+                                        text="Pick something to play")
+                return
+            count, middle = max((width - 40) // 6, 1), height * 0.6
+            for i in range(count if self.peaks else 0):
+                x = 20 + i * 6
+                tall = 2 + self.peaks[i * len(self.peaks) // count] * height * 0.24
+                self.screen.create_rectangle(x, middle - tall, x + 4, middle + tall, width=0,
+                                             fill=blend(PINK, CORAL, i / count))
             self.screen.create_text(
-                self.screen.winfo_width() // 2, self.screen.winfo_height() // 2,
-                text="\u266a\n" + self.path.stem, fill="white", justify="center",
-                width=max(self.screen.winfo_width() - 40, 100))
+                width // 2, height * 0.2, text=self.path.stem, fill=TEXT,
+                justify="center", font=self.screen.winfo_toplevel().bold,
+                width=max(width - 40, 100))
 
         def picture_size(self):
             """The largest size with the video's shape that fits the screen area."""
@@ -881,9 +1203,9 @@ def run_gui():
 
         def unload(self):
             self.halt()
-            self.path = self.info = None
-            self.screen.delete("all")
-            self.image = None
+            self.path = self.info = self.image = self.peaks = None
+            self.show_note()
+            self.seek_bar.show(0, None)
             self.show_time(0, 0)
 
         def toggle(self):
@@ -927,9 +1249,7 @@ def run_gui():
 
         def fit(self):
             self.resize_timer = None
-            if self.path is None:
-                return
-            if not self.info["fps"]:
+            if self.path is None or not self.info["fps"]:
                 self.show_note()
             elif self.playback is not None and self.playback.size != self.picture_size():
                 self.seek(self.playback.position())
@@ -956,6 +1276,13 @@ def run_gui():
                     self.status["text"] = problem
                 else:
                     self.loaded(path, info)
+            while not self.shapes.empty():
+                open_id, peaks = self.shapes.get()
+                if open_id == self.open_id and self.path is not None:
+                    self.peaks = peaks
+                    self.seek_bar.show(self.info["duration"], peaks)
+                    if not self.info["fps"]:
+                        self.show_note()
             if self.playback is not None:
                 data = self.playback.picture()
                 if data:
@@ -969,6 +1296,7 @@ def run_gui():
             self.timer = self.frame.after(100 if self.playback is None else 10, self.tick)
 
         def close(self):
+            self.open_id += 1  # stops measuring a sound wave
             self.frame.after_cancel(self.timer)
             self.halt()
             if self.speaker is not None:
@@ -983,12 +1311,13 @@ def run_gui():
             self.frame = frame = ttk.Frame(parent, padding=16)
             ttk.Label(frame, text="Use my YouTube sign-in from").grid(
                 row=0, column=0, sticky="w")
+            frame.columnconfigure(1, weight=1)
             self.choice = ttk.Combobox(frame, state="readonly", width=14,
                                        values=[self.OFF, *BROWSERS])
             self.choice.set(self.browser or self.OFF)
             self.choice.grid(row=0, column=1, sticky="w", padx=(10, 0))
             self.choice.bind("<<ComboboxSelected>>", lambda _e: self.changed())
-            self.status = ttk.Label(frame)
+            self.status = ttk.Label(frame, style="Heading.TLabel")
             self.status.grid(row=1, column=0, columnspan=2, sticky="w", pady=(10, 0))
             notes = [
                 "Sign in to YouTube in that browser first. LinkClip then uses that sign-in "
@@ -1004,7 +1333,8 @@ def run_gui():
                 notes.append("Safari only works if LinkClip has Full Disk Access in "
                              "System Settings > Privacy & Security.")
             for row, note in enumerate(notes, 2):
-                ttk.Label(frame, text=note, wraplength=560, justify="left").grid(
+                ttk.Label(frame, text=note, wraplength=560, justify="left",
+                          style="Muted.TLabel").grid(
                     row=row, column=0, columnspan=2, sticky="w", pady=(12, 0))
             self.show()
 
@@ -1027,6 +1357,7 @@ def run_gui():
         top = tk.Toplevel(root)
         top.withdraw()  # until it is in place
         top.title("Your YouTube sign-in")
+        top.configure(background=BASE)
         top.resizable(False, False)
         top.transient(root)
 
@@ -1037,16 +1368,14 @@ def run_gui():
         top.protocol("WM_DELETE_WINDOW", close)
         frame = ttk.Frame(top, padding=20)
         frame.pack(fill="both", expand=True)
-        bold = tkfont.nametofont("TkDefaultFont").copy()
-        bold.configure(weight="bold")
-        top.bold = bold  # Tk forgets fonts that nothing refers to
+        GradientBar(top, 3, percent=100).pack(fill="x", side="top", before=frame)
         state = f"On, using {browser}" if browser else "Off"
-        ttk.Label(frame, text=f"YouTube sign-in is currently: {state}", font=bold).pack(
+        ttk.Label(frame, text=f"YouTube sign-in is currently: {state}", font=root.bold).pack(
             anchor="w")
         for heading, text in SIGNIN_NOTICE:
-            ttk.Label(frame, text=heading, font=bold).pack(anchor="w", pady=(12, 2))
+            ttk.Label(frame, text=heading, style="Heading.TLabel").pack(anchor="w", pady=(12, 2))
             ttk.Label(frame, text=text, wraplength=440, justify="left").pack(anchor="w")
-        okay = ttk.Button(frame, text="Okay", command=close)
+        okay = ttk.Button(frame, text="Okay", command=close, style="Accent.TButton")
         okay.pack(anchor="e", pady=(18, 0))
         for key in ("<Return>", "<KP_Enter>", "<Escape>"):
             top.bind(key, lambda _e: close())
@@ -1055,6 +1384,7 @@ def run_gui():
         x = root.winfo_rootx() + (root.winfo_width() - top.winfo_reqwidth()) // 2
         y = root.winfo_rooty() + (root.winfo_height() - top.winfo_reqheight()) // 2
         top.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        darken_title_bar(top)
         top.deiconify()
         top.wait_visibility()
         top.grab_set()  # the main window waits for Okay
@@ -1075,8 +1405,16 @@ def run_gui():
             self.youtube_ended = None  # when the last YouTube download ended
 
             root.title(APP_NAME)
-            root.minsize(640, 480)
-            self.tabs = ttk.Notebook(root)
+            root.minsize(700, 540)
+            apply_theme(root)
+            darken_title_bar(root)
+            GradientBar(root, 3, percent=100).pack(fill="x")
+            header = ttk.Frame(root, padding=(16, 12, 16, 0))
+            header.pack(fill="x")
+            ttk.Label(header, text=APP_NAME, style="Big.TLabel").pack(side="left")
+            nav = ttk.Frame(header)
+            nav.pack(side="right")
+            self.tabs = ttk.Notebook(root, style="Bare.TNotebook")
             self.tabs.pack(fill="both", expand=True)
             frame = ttk.Frame(self.tabs, padding=16)
             self.tabs.add(frame, text="Download")
@@ -1087,20 +1425,32 @@ def run_gui():
             self.tabs.add(self.player.frame, text="Player")
             self.settings = Settings(self.tabs)
             self.tabs.add(self.settings.frame, text="Settings")
+            self.nav = []  # a button and the line under it, for each tab
+            for index in range(self.tabs.index("end")):
+                button = ttk.Button(nav, text=self.tabs.tab(index, "text"),
+                                    style="Nav.TButton",
+                                    command=lambda index=index: self.tabs.select(index))
+                button.grid(row=0, column=index)
+                line = GradientBar(nav, 3, trough=BASE)
+                line.grid(row=1, column=index, sticky="ew", padx=10)
+                self.nav.append((button, line))
+            self.tabs.enable_traversal()  # Ctrl+Tab goes to the next one
             self.tabs.bind("<<NotebookTabChanged>>", lambda _e: self.tab_changed())
             frame.columnconfigure(0, weight=1)
             frame.rowconfigure(4, weight=1)
             frame.rowconfigure(6, weight=1)
 
-            ttk.Label(frame, text="Video URL").grid(row=0, column=0, sticky="w")
+            ttk.Label(frame, text="Video URL", style="Muted.TLabel").grid(
+                row=0, column=0, sticky="w")
             self.url = ttk.Entry(frame, width=60)
             self.url.grid(row=1, column=0, sticky="ew", pady=(4, 0))
             self.toggle = ttk.Checkbutton(frame, text="Audio only",
                                           variable=self.audio_only)
             self.toggle.grid(row=1, column=1, padx=(10, 2), pady=(4, 0))
-            self.button = ttk.Button(frame, text="Enter", command=self.submit)
+            self.button = ttk.Button(frame, text="Enter", command=self.submit,
+                                     style="Accent.TButton")
             self.button.grid(row=1, column=2, padx=(8, 0), pady=(4, 0))
-            self.bar = ttk.Progressbar(frame, maximum=100)
+            self.bar = GradientBar(frame, 8)
             self.bar.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(14, 4))
             self.status = ttk.Label(frame, wraplength=560)
             self.status.grid(row=3, column=0, columnspan=3, sticky="w")
@@ -1110,6 +1460,9 @@ def run_gui():
             queue_frame.columnconfigure(0, weight=1)
             queue_frame.rowconfigure(0, weight=1)
             self.list = ttk.Treeview(queue_frame, height=6, columns=("type", "state"))
+            for tag, color in (("active", TEXT), ("waiting", MUTED), ("done", CYAN),
+                               ("exists", CORAL), ("failed", CORAL)):
+                self.list.tag_configure(tag, foreground=color)
             for column, text, width in (("#0", "Queue", 340), ("type", "Type", 70),
                                         ("state", "Status", 150)):
                 self.list.heading(column, text=text, anchor="w")
@@ -1122,7 +1475,7 @@ def run_gui():
             buttons = ttk.Frame(frame)
             buttons.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(6, 0))
             buttons.columnconfigure(0, weight=1)
-            self.count = ttk.Label(buttons)
+            self.count = ttk.Label(buttons, style="Muted.TLabel")
             self.count.grid(row=0, column=0, sticky="w")
             self.resume_button = ttk.Button(buttons, text="Resume", command=self.resume)
             self.resume_button.grid(row=0, column=1, padx=(8, 0))
@@ -1132,9 +1485,18 @@ def run_gui():
                                            command=self.clear_finished)
             self.clear_button.grid(row=0, column=3, padx=(8, 0))
 
-            self.log = scrolledtext.ScrolledText(frame, height=7, width=70,
-                                                 state="disabled", wrap="word")
-            self.log.grid(row=6, column=0, columnspan=3, sticky="nsew", pady=(8, 0))
+            log_frame = ttk.Frame(frame)
+            log_frame.grid(row=6, column=0, columnspan=3, sticky="nsew", pady=(12, 0))
+            log_frame.columnconfigure(0, weight=1)
+            log_frame.rowconfigure(0, weight=1)
+            self.log = tk.Text(log_frame, height=6, width=70, state="disabled", wrap="word",
+                               background=DEEP, foreground=MUTED, relief="flat",
+                               highlightthickness=0, borderwidth=0, padx=10, pady=8,
+                               selectbackground=HOVER, selectforeground=TEXT)
+            self.log.grid(row=0, column=0, sticky="nsew")
+            scroll = ttk.Scrollbar(log_frame, command=self.log.yview)
+            scroll.grid(row=0, column=1, sticky="ns")
+            self.log["yscrollcommand"] = scroll.set
 
             self.url.bind("<Return>", lambda _e: self.submit())
             self.url.bind("<KP_Enter>", lambda _e: self.submit())
@@ -1156,6 +1518,10 @@ def run_gui():
                 self.player.refresh()
 
         def tab_changed(self):
+            for index, (button, line) in enumerate(self.nav):
+                here = index == self.tabs.index("current")
+                button.state(["selected" if here else "!selected"])
+                line.set(100 if here else 0)
             self.refresh_player()
             if self.tabs.select() == str(self.search.frame):
                 self.search.query.focus_set()
@@ -1194,7 +1560,7 @@ def run_gui():
                 return "That one is already in the queue."
             if len(pending) >= QUEUE_LIMIT:
                 return f"The queue is full ({QUEUE_LIMIT} at most)."
-            row = self.list.insert("", "end", text=title or url,
+            row = self.list.insert("", "end", text=title or url, tags="waiting",
                                    values=("Audio" if audio_only else "Video", "Waiting"))
             self.items[row] = {"url": url, "audio_only": audio_only, "state": "waiting"}
             self.list.see(row)
@@ -1223,7 +1589,7 @@ def run_gui():
                 wait = (random.uniform(*YOUTUBE_PAUSE)
                         - (time.monotonic() - self.youtube_ended))
                 if wait > 0:
-                    self.bar["value"] = 0
+                    self.bar.set(0)
                     self.status["text"] = ("Pausing a few seconds before the next download, "
                                            "so YouTube is less likely to block you...")
                     self.pause_timer = self.root.after(int(wait * 1000), self.begin)
@@ -1238,8 +1604,9 @@ def run_gui():
                 return
             item = self.items[self.current]
             item["state"] = "active"
+            self.list.item(self.current, tags="active")
             self.list.set(self.current, "state", "Starting...")
-            self.bar["value"] = 0
+            self.bar.set(0)
             self.status["text"] = "Starting..."
             threading.Thread(target=self.download, daemon=True, args=(
                 item["url"], item["audio_only"], self.settings.browser)).start()
@@ -1253,12 +1620,14 @@ def run_gui():
             if kind == "blocked":
                 # The rest would fail the same way, so keep them all for later.
                 item["state"] = "waiting"
+                self.list.item(row, tags="waiting")
                 self.list.set(row, "state", "Waiting (blocked)")
                 self.held = True
-                self.bar["value"] = 0
+                self.bar.set(0)
                 self.status["text"] = text + " Then click Resume."
                 return
             item["state"] = kind
+            self.list.item(row, tags=kind)
             self.list.set(row, "state", {
                 "done": "Done", "exists": "Name already exists"}.get(kind, "Failed"))
             self.finished.append((kind, text))
@@ -1271,7 +1640,7 @@ def run_gui():
                 self.status["text"] = "The queue is empty."
                 return
             kinds = [kind for kind, _ in self.finished]
-            self.bar["value"] = 0 if kinds[-1] == "failed" else 100
+            self.bar.set(0 if kinds[-1] == "failed" else 100)
             total, failed = len(kinds), kinds.count("failed")
             skipped = kinds.count("exists")
             text = self.finished[-1][1]
@@ -1307,7 +1676,7 @@ def run_gui():
         def download(self, url, audio_only, browser):
             saved, last_error, existing = None, None, set()
             try:
-                outdir = downloads_dir()
+                outdir = save_dir()
                 outdir.mkdir(parents=True, exist_ok=True)
                 self.process = start(
                     download_args(url, outdir, audio_only, browser))
@@ -1347,7 +1716,7 @@ def run_gui():
                 kind, value = self.messages.get()
                 if kind == "progress":
                     try:
-                        self.bar["value"] = float(value.rstrip("%"))
+                        self.bar.set(float(value.rstrip("%")))
                         self.status["text"] = f"Downloading... {value}"
                         self.list.set(self.current, "state", f"Downloading {value}")
                     except ValueError:
@@ -1358,7 +1727,7 @@ def run_gui():
                     self.log.see("end")
                     self.log["state"] = "disabled"
                 elif kind == "ready":
-                    self.status["text"] = f"Ready. Files are saved to {downloads_dir()}"
+                    self.status["text"] = f"Ready. Files are saved to {save_dir()}"
                     for widget in (self.button, self.toggle, self.search.search_button):
                         widget.state(["!disabled"])
                 elif kind == "title":
