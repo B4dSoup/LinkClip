@@ -185,10 +185,14 @@ def stop(process):
             pass
 
 
+def app_file(name):
+    """A file that travels with the app, packaged or not."""
+    return Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / name
+
+
 def install_tools():
     """Unpack tools.zip if this version of it isn't unpacked yet."""
-    here = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
-    bundle = here / "tools.zip"
+    bundle = app_file("tools.zip")
     if not bundle.exists():
         raise RuntimeError("tools.zip is missing. Run fetch_tools.py first.")
     with zipfile.ZipFile(bundle) as z:
@@ -740,6 +744,26 @@ def run_gui():
         # The header has its own buttons, so the notebook shows no tabs.
         style.layout("Bare.TNotebook.Tab", [])
         style.configure("Bare.TNotebook", borderwidth=0, tabmargins=0, padding=0)
+
+    def set_icon(root):
+        """The icon in the title bar and taskbar."""
+        try:
+            if WINDOWS:
+                root.iconbitmap(default=str(app_file("assets/icon.ico")))
+            elif not (MAC and getattr(sys, "frozen", False)):  # a Mac app has its own
+                root.icons = [tk.PhotoImage(master=root, file=app_file(f"assets/{name}.png"))
+                              for name in ("icon", "icon-48")]
+                root.iconphoto(True, *root.icons)
+        except tk.TclError:
+            pass  # the app works without it
+
+    def load_mark(root, height):
+        """The logo at the size nearest to height, or None."""
+        size = min((28, 40, 56), key=lambda size: abs(size - height))
+        try:
+            return tk.PhotoImage(master=root, file=app_file(f"assets/mark-{size}.png"))
+        except tk.TclError:
+            return None
 
     def darken_title_bar(window):
         """Windows 10 and 11 can match the title bar to a dark app."""
@@ -1406,11 +1430,15 @@ def run_gui():
 
             root.title(APP_NAME)
             root.minsize(700, 540)
+            set_icon(root)
             apply_theme(root)
             darken_title_bar(root)
             GradientBar(root, 3, percent=100).pack(fill="x")
             header = ttk.Frame(root, padding=(16, 12, 16, 0))
             header.pack(fill="x")
+            self.mark = load_mark(root, root.big.metrics("linespace") * 1.15)
+            if self.mark is not None:
+                ttk.Label(header, image=self.mark).pack(side="left", padx=(0, 10))
             ttk.Label(header, text=APP_NAME, style="Big.TLabel").pack(side="left")
             nav = ttk.Frame(header)
             nav.pack(side="right")
@@ -1764,6 +1792,10 @@ def self_test(report):
         lines.append(f"Tk {tkinter.TkVersion}")
         import miniaudio  # sound for the Player tab
         lines.append(f"miniaudio {miniaudio.__version__}")
+        for name in ("icon.ico", "icon.png", "icon-48.png",
+                     "mark-28.png", "mark-40.png", "mark-56.png"):
+            if not app_file(f"assets/{name}").is_file():
+                raise RuntimeError(f"assets/{name} is missing")
         install_tools()
         for name, flag in (("yt-dlp", "--version"), ("ffmpeg", "-version"),
                            ("ffprobe", "-version"), ("deno", "--version")):
@@ -1782,6 +1814,9 @@ if __name__ == "__main__":
     if WINDOWS and getattr(sys, "frozen", False):
         import ctypes
         ctypes.windll.kernel32.SetDllDirectoryW(None)
+    elif WINDOWS:  # otherwise the taskbar shows Python's icon
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_NAME)
     if len(sys.argv) == 3 and sys.argv[1] == "--self-test":
         sys.exit(self_test(sys.argv[2]))
     run_gui()

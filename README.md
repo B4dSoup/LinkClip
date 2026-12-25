@@ -1,3 +1,5 @@
+<img src="assets/logo.png" alt="LinkClip" width="440">
+
 # LinkClip
 
 Paste a video link, press Enter, and an MP4 (720p where available) is saved to

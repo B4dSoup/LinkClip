@@ -30,9 +30,14 @@ jobs:
 
       - name: Package
         run: |
-          pyinstaller --noconfirm --windowed --name "LinkClip" \
+          case "${{ matrix.name }}" in
+            Mac*) icon=assets/icon.icns ;;
+            *)    icon=assets/icon.ico ;;
+          esac
+          pyinstaller --noconfirm --windowed --name "LinkClip" --icon "$icon" \
             --hidden-import _cffi_backend \
-            --add-data "tools.zip:." --add-data "licenses:licenses" app.py
+            --add-data "tools.zip:." --add-data "assets:assets" \
+            --add-data "licenses:licenses" app.py
 
       - name: Check that the packaged app can run every tool
         run: |
